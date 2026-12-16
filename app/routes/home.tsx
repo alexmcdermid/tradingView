@@ -95,6 +95,7 @@ import { MonthlyCalendar } from "../components/MonthlyCalendar";
 import { useAuth } from "../auth/AuthProvider";
 import { ApiError } from "../api/client";
 import {
+  computeAnnualMarginFee,
   computeClosingMonthMarginFee,
   computeMarginFee,
   computeRealizedPnl,
@@ -1362,7 +1363,7 @@ export default function Home() {
     filtered.forEach((trade) => {
       const fullMarginFee = toUsdMarginFee(trade);
       const marginFee = closingMonthMarginOnly
-        ? toUsdAmount(trade, computeClosingMonthMarginFee(trade))
+        ? computeClosingMonthMarginFee(trade, trade.currency === "CAD" ? cadToUsd : 1)
         : fullMarginFee;
       const values = {
         pnl: toUsd(trade) + fullMarginFee - marginFee,
@@ -1446,7 +1447,10 @@ export default function Home() {
       const scopedYear = year
         ?? (day ? Number(day.slice(0, 4)) : month ? Number(month.slice(0, 4)) : resolveLatestTradeYear(list));
       const scoped = computeSummary(list, String(scopedYear), rate, fxDate, { closingMonthMarginOnly: false });
-      const marginFee = scoped.monthly.reduce((total, bucket) => total + (bucket.marginFee ?? 0), 0);
+      const marginFee = list.reduce((total, trade) => {
+        const exchangeRate = trade.currency === "CAD" ? scoped.cadToUsdRate : 1;
+        return total + computeAnnualMarginFee(trade, scopedYear, exchangeRate);
+      }, 0);
       const bestMonth = pickBestBucket(scoped.monthly);
       const scopedMonth = month ?? (day ? day.slice(0, 7) : bestMonth?.period ?? null);
       const bestDay = day

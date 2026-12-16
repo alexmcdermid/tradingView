@@ -168,6 +168,7 @@ describe("Home (guest mode)", () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.clearAllMocks();
     cleanup();
   });
@@ -189,7 +190,9 @@ describe("Home (guest mode)", () => {
     expect(screen.getByRole("button", { name: /sign in/i })).toBeInTheDocument();
   });
 
-  it("lets a guest log a trade locally", async () => {
+  it("lets a guest log a trade locally and splits its margin as the calendar crosses years", async () => {
+    vi.setSystemTime(new Date("2026-12-15T18:00:00Z"));
+    authState.preferences = { dashboardWidgets: ["MARGIN_CHARGED"] };
     const router = createMemoryRouter([
       { path: "/", element: <Home /> },
     ]);
@@ -206,8 +209,9 @@ describe("Home (guest mode)", () => {
     fireEvent.change(screen.getByLabelText(/quantity/i), { target: { value: "10" } });
     fireEvent.change(screen.getByLabelText(/entry price/i), { target: { value: "100" } });
     fireEvent.change(screen.getByLabelText(/exit price/i), { target: { value: "110" } });
-    fireEvent.change(screen.getByLabelText(/opened/i), { target: { value: "2024-01-01" } });
-    fireEvent.change(screen.getByLabelText(/closed/i), { target: { value: "2024-01-02" } });
+    fireEvent.change(screen.getByLabelText(/margin rate/i), { target: { value: "36.5" } });
+    fireEvent.change(screen.getByLabelText(/opened/i), { target: { value: "2026-12-01" } });
+    fireEvent.change(screen.getByLabelText(/closed/i), { target: { value: "2027-01-11" } });
 
     await user.click(screen.getByRole("button", { name: /save/i }));
 
@@ -217,6 +221,13 @@ describe("Home (guest mode)", () => {
 
     expect(mockCreateTrade).not.toHaveBeenCalled();
     expect(mockUpdateTrade).not.toHaveBeenCalled();
+    expect(await screen.findByText("Margin Charged (2026)")).toBeInTheDocument();
+    expect(await screen.findByText("31.00 USD")).toBeInTheDocument();
+
+    await user.click(await screen.findByRole("button", { name: "Next month" }));
+    expect(await screen.findByText("Margin Charged (2027)")).toBeInTheDocument();
+    expect(await screen.findByText("10.00 USD")).toBeInTheDocument();
+    expect(await screen.findByText("2027-01: 10.00 USD")).toBeInTheDocument();
   }, 10000);
 });
 
