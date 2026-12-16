@@ -52,22 +52,32 @@ export const computeMarginFee = (inputs: MarginFeeInputs) => {
   return Number.isFinite(fee) ? Number(fee.toFixed(2)) : 0;
 };
 
-/**
- * The part of a trade's margin fee accrued in the month it closes, matching the API's summary buckets.
- * Earlier months' share is rounded on its own and subtracted, so both parts add up to the margin fee.
- */
-export const computeClosingMonthMarginFee = (inputs: MarginFeeInputs) => {
-  const totalMarginFee = computeMarginFee(inputs);
-  const openedAt = toUtcMidnight(inputs.openedAt);
-  const closedAt = toUtcMidnight(inputs.closedAt);
-  if (totalMarginFee <= 0 || openedAt === null || closedAt === null) return totalMarginFee;
-  const closedAtDate = new Date(closedAt);
-  const closingMonthStart = Date.UTC(closedAtDate.getUTCFullYear(), closedAtDate.getUTCMonth(), 1);
-  if (openedAt >= closingMonthStart) return totalMarginFee;
-  const daysHeld = (closedAt - openedAt) / MS_PER_DAY;
-  const daysBeforeClosingMonth = (closingMonthStart - openedAt) / MS_PER_DAY;
-  const chargedBeforeClosingMonth = Number(((totalMarginFee * daysBeforeClosingMonth) / daysHeld).toFixed(2));
-  return Number((totalMarginFee - chargedBeforeClosingMonth).toFixed(2));
+const computeMarginFeeForPeriod = (
+  inputs: MarginFeeInputs,
+  startInclusive: string,
+  endExclusive: string,
+  exchangeRate: number
+) => {
+  const { openedAt, closedAt } = inputs;
+  if (!openedAt || !closedAt || !inputs.marginRate) return 0;
+  if (openedAt >= endExclusive || closedAt <= startInclusive) return 0;
+
+  // Use cumulative cents at each boundary so extending the close date leaves past years unchanged.
+  const centsBefore = (boundary: string) => {
+    if (openedAt >= boundary) return 0;
+    const accrued = computeMarginFee({ ...inputs, closedAt: closedAt < boundary ? closedAt : boundary });
+    return Math.round(Math.round(accrued * 100) * exchangeRate);
+  };
+  return (centsBefore(endExclusive) - centsBefore(startInclusive)) / 100;
+};
+
+export const computeAnnualMarginFee = (inputs: MarginFeeInputs, year: number, exchangeRate = 1) =>
+  computeMarginFeeForPeriod(inputs, `${year}-01-01`, `${year + 1}-01-01`, exchangeRate);
+
+export const computeClosingMonthMarginFee = (inputs: MarginFeeInputs, exchangeRate = 1) => {
+  if (!inputs.closedAt) return 0;
+  const monthStart = `${inputs.closedAt.slice(0, 7)}-01`;
+  return computeMarginFeeForPeriod(inputs, monthStart, inputs.closedAt, exchangeRate);
 };
 
 export const computeRealizedPnl = (inputs: {
