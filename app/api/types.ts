@@ -359,13 +359,8 @@ export interface TaxReportFilters {
   directions?: TradeDirection[];
 }
 
-export type TaxReportExportType =
-  | "TRADE_LEDGER"
-  | "DISPOSITIONS"
-  | "ANNUAL_SUMMARY"
-  | "POSITION_SUMMARY"
-  | "REPURCHASE_REVIEW"
-  | "PDF_REPORT";
+// Raw CSVs (transactions, trade ledger) and computed reports (Excel workbook, PDF) with the CRA view.
+export type TaxReportExportType = "TRANSACTIONS" | "TRADE_LEDGER" | "WORKBOOK" | "PDF_REPORT";
 
 export interface TaxReportExportRequest {
   reportType: TaxReportExportType;

@@ -7,13 +7,19 @@ import type {
   TaxYearOverview,
 } from "./types";
 
+type ExportFormat = "csv" | "xlsx" | "pdf";
+
+const EXPORT_MEDIA_TYPES: Record<ExportFormat, string> = {
+  csv: "text/csv",
+  xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  pdf: "application/pdf",
+};
+
 // The server's filename slug and extension for each export, used only as a fallback filename.
-const EXPORT_FILENAMES: Record<TaxReportExportType, { slug: string; extension: "csv" | "pdf" }> = {
+const EXPORT_FILENAMES: Record<TaxReportExportType, { slug: string; extension: ExportFormat }> = {
+  TRANSACTIONS: { slug: "transactions", extension: "csv" },
   TRADE_LEDGER: { slug: "trade-ledger", extension: "csv" },
-  DISPOSITIONS: { slug: "dispositions", extension: "csv" },
-  ANNUAL_SUMMARY: { slug: "annual-summary", extension: "csv" },
-  POSITION_SUMMARY: { slug: "position-summary", extension: "csv" },
-  REPURCHASE_REVIEW: { slug: "repurchase-review", extension: "csv" },
+  WORKBOOK: { slug: "workbook", extension: "xlsx" },
   PDF_REPORT: { slug: "report", extension: "pdf" },
 };
 
@@ -34,7 +40,7 @@ export async function downloadTaxReportExport(exportRequest: TaxReportExportRequ
   return requestBlob("/reports/exports", {
     method: "POST",
     // JSON stays acceptable so error responses keep their message.
-    headers: { Accept: `${extension === "pdf" ? "application/pdf" : "text/csv"}, application/json` },
+    headers: { Accept: `${EXPORT_MEDIA_TYPES[extension]}, application/json` },
     body: JSON.stringify(exportRequest),
     // The API exposes Content-Disposition through CORS, so the server names the file after the
     // filters. This fallback is only for a response that arrives without the header.
