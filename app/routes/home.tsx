@@ -61,6 +61,7 @@ import {
   fetchTradeCountStats,
   fetchTradeHistory,
   fetchTrades,
+  moveTradesToClosedAt,
   updateTrade,
 } from "../api/trades";
 import type {
@@ -94,7 +95,12 @@ import { TradesTable } from "../components/TradesTable";
 import { MonthlyCalendar } from "../components/MonthlyCalendar";
 import { useAuth } from "../auth/AuthProvider";
 import { ApiError } from "../api/client";
-import { computeMarginFee, computeRealizedPnl } from "../utils/tradeMath";
+import {
+  computeAnnualMarginFee,
+  computeClosingMonthMarginFee,
+  computeMarginFee,
+  computeRealizedPnl,
+} from "../utils/tradeMath";
 import {
   buildSharePayload,
   buildTradesSharePayload,
@@ -166,6 +172,7 @@ const DASHBOARD_WIDGET_OPTIONS: Array<{ id: DashboardWidgetId; label: string }> 
   { id: "ACCOUNT_STATS", label: "Account Stats" },
   { id: "TRADE_COUNTS", label: "Trade Counts" },
   { id: "INFERRED_ACCOUNT_TRADE_COUNTS", label: "Inferred Account Trade Counts" },
+  { id: "MARGIN_CHARGED", label: "Margin Charged" },
 ];
 const DASHBOARD_WIDGET_IDS = DASHBOARD_WIDGET_OPTIONS.map((option) => option.id);
 type CalendarMarginMode = "net" | "pnl" | "margin" | "combined";
@@ -384,6 +391,7 @@ const convertUsdStats = (
   return {
     ...stats,
     totalPnl: convertUsdAmount(stats.totalPnl, displayCurrency, rate) ?? stats.totalPnl,
+    marginFee: convertUsdAmount(stats.marginFee, displayCurrency, rate),
     bestDay: convertUsdBucket(stats.bestDay, displayCurrency, rate),
     bestMonth: convertUsdBucket(stats.bestMonth, displayCurrency, rate),
     displayCurrency,
@@ -989,7 +997,7 @@ export default function Home() {
   const [tradeHistoryRows, setTradeHistoryRows] = useState<TradeHistory[]>([]);
   const [tradeHistorySubject, setTradeHistorySubject] = useState<Trade | null>(null);
   const [loadingTradeHistory, setLoadingTradeHistory] = useState(false);
-  const [draggingTradeId, setDraggingTradeId] = useState<string | null>(null);
+  const [draggingTradeIds, setDraggingTradeIds] = useState<string[]>([]);
   const [touchDropTargetDate, setTouchDropTargetDate] = useState<string | null>(null);
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
   const [tradeToDelete, setTradeToDelete] = useState<Trade | null>(null);
@@ -1308,22 +1316,20 @@ export default function Home() {
     });
   }, [accounts, token, user]);
 
-  const computeSummary = useCallback((list: Trade[], month?: string, rate?: number, fxDate?: string): PnlSummary => {
+  // Mirrors the API summary: with closingMonthMarginOnly, each trade nets only the margin accrued in its closing month.
+  const computeSummary = useCallback((
+    list: Trade[],
+    month?: string,
+    rate?: number,
+    fxDate?: string,
+    { closingMonthMarginOnly = true }: { closingMonthMarginOnly?: boolean } = {}
+  ): PnlSummary => {
     const cadToUsd = resolveCadToUsdRate(rate);
     const rateDate = fxDate ?? new Date().toISOString().slice(0, 10);
-    const toUsd = (trade: Trade) =>
-      trade.currency === "CAD" ? trade.realizedPnl * cadToUsd : trade.realizedPnl;
-    const toUsdMarginFee = (trade: Trade) => {
-      const marginFee = computeMarginFee({
-        entryPrice: trade.entryPrice,
-        quantity: trade.quantity,
-        assetType: trade.assetType,
-        marginRate: trade.marginRate ?? 0,
-        openedAt: trade.openedAt,
-        closedAt: trade.closedAt,
-      });
-      return trade.currency === "CAD" ? marginFee * cadToUsd : marginFee;
-    };
+    const toUsdAmount = (trade: Trade, amount: number) =>
+      trade.currency === "CAD" ? amount * cadToUsd : amount;
+    const toUsd = (trade: Trade) => toUsdAmount(trade, trade.realizedPnl);
+    const toUsdMarginFee = (trade: Trade) => toUsdAmount(trade, computeMarginFee(trade));
     const toUsdNotional = (trade: Trade) => {
       const multiplier = trade.assetType === "OPTION" ? 100 : 1;
       const notional = trade.entryPrice * trade.quantity * multiplier;
@@ -1333,37 +1339,46 @@ export default function Home() {
     const filtered = month
       ? list.filter((trade) => trade.closedAt.startsWith(month))
       : list;
-    const totalPnl = filtered.reduce((acc, trade) => acc + toUsd(trade), 0);
     const totalNotional = filtered.reduce((acc, trade) => {
       const multiplier = trade.assetType === "OPTION" ? 100 : 1;
       const notional = trade.entryPrice * trade.quantity * multiplier;
       const usdNotional = trade.currency === "CAD" ? notional * cadToUsd : notional;
       return acc + Math.abs(usdNotional);
     }, 0);
+    const dailyMap = new Map<string, { pnl: number; trades: number; notional: number; marginFee: number }>();
+    const monthlyMap = new Map<string, { pnl: number; trades: number; notional: number; marginFee: number }>();
+    const addToBucket = (
+      map: typeof dailyMap,
+      period: string,
+      values: { pnl: number; trades: number; notional: number; marginFee: number }
+    ) => {
+      const existing = map.get(period);
+      map.set(period, {
+        pnl: (existing?.pnl || 0) + values.pnl,
+        trades: (existing?.trades || 0) + values.trades,
+        notional: (existing?.notional || 0) + values.notional,
+        marginFee: (existing?.marginFee || 0) + values.marginFee,
+      });
+    };
+
+    filtered.forEach((trade) => {
+      const fullMarginFee = toUsdMarginFee(trade);
+      const marginFee = closingMonthMarginOnly
+        ? computeClosingMonthMarginFee(trade, trade.currency === "CAD" ? cadToUsd : 1)
+        : fullMarginFee;
+      const values = {
+        pnl: toUsd(trade) + fullMarginFee - marginFee,
+        trades: 1,
+        notional: toUsdNotional(trade),
+        marginFee,
+      };
+      addToBucket(dailyMap, trade.closedAt.slice(0, 10), values);
+      addToBucket(monthlyMap, trade.closedAt.slice(0, 7), values);
+    });
+    const totalPnl = Array.from(monthlyMap.values()).reduce((acc, bucket) => acc + bucket.pnl, 0);
     const pnlPercent = totalNotional > 0
       ? Number(((totalPnl / totalNotional) * 100).toFixed(2))
       : undefined;
-    const dailyMap = new Map<string, { pnl: number; trades: number; notional: number; marginFee: number }>();
-    const monthlyMap = new Map<string, { pnl: number; trades: number; notional: number; marginFee: number }>();
-
-    filtered.forEach((trade) => {
-      const day = trade.closedAt.slice(0, 10);
-      const month = trade.closedAt.slice(0, 7);
-      const notional = toUsdNotional(trade);
-      const marginFee = toUsdMarginFee(trade);
-      dailyMap.set(day, {
-        pnl: (dailyMap.get(day)?.pnl || 0) + toUsd(trade),
-        trades: (dailyMap.get(day)?.trades || 0) + 1,
-        notional: (dailyMap.get(day)?.notional || 0) + notional,
-        marginFee: (dailyMap.get(day)?.marginFee || 0) + marginFee,
-      });
-      monthlyMap.set(month, {
-        pnl: (monthlyMap.get(month)?.pnl || 0) + toUsd(trade),
-        trades: (monthlyMap.get(month)?.trades || 0) + 1,
-        notional: (monthlyMap.get(month)?.notional || 0) + notional,
-        marginFee: (monthlyMap.get(month)?.marginFee || 0) + marginFee,
-      });
-    });
 
     const daily: PnlBucket[] = Array.from(dailyMap.entries())
       .sort((a, b) => (a[0] < b[0] ? 1 : -1))
@@ -1432,7 +1447,11 @@ export default function Home() {
     ): AggregateStats => {
       const scopedYear = year
         ?? (day ? Number(day.slice(0, 4)) : month ? Number(month.slice(0, 4)) : resolveLatestTradeYear(list));
-      const scoped = computeSummary(list, String(scopedYear), rate, fxDate);
+      const scoped = computeSummary(list, String(scopedYear), rate, fxDate, { closingMonthMarginOnly: false });
+      const marginFee = list.reduce((total, trade) => {
+        const exchangeRate = trade.currency === "CAD" ? scoped.cadToUsdRate : 1;
+        return total + computeAnnualMarginFee(trade, scopedYear, exchangeRate);
+      }, 0);
       const bestMonth = pickBestBucket(scoped.monthly);
       const scopedMonth = month ?? (day ? day.slice(0, 7) : bestMonth?.period ?? null);
       const bestDay = day
@@ -1452,6 +1471,7 @@ export default function Home() {
         year: scopedYear,
         month: scopedMonth,
         day: day ?? null,
+        marginFee: Number(marginFee.toFixed(2)),
       };
     },
     [computeSummary, pickBestBucket, resolveLatestTradeYear]
@@ -2210,18 +2230,18 @@ export default function Home() {
     }
   };
 
-  const handleDropTradeToDate = async (tradeId: string, date: string) => {
-    setDraggingTradeId(null);
-    const trade = trades.find((item) => item.id === tradeId);
-    if (!trade || trade.closedAt === date) {
+  const handleDropTradesToDate = async (tradeIds: string[], date: string) => {
+    setDraggingTradeIds([]);
+    const tradeIdsToMove = new Set(
+      trades.filter((trade) => tradeIds.includes(trade.id) && trade.closedAt !== date).map((trade) => trade.id)
+    );
+    if (tradeIdsToMove.size === 0) {
       return;
     }
 
-    const payload = tradeToPayload(trade, { closedAt: date });
-
     try {
       if (user && token) {
-        await updateTrade(trade.id, payload);
+        await moveTradesToClosedAt(Array.from(tradeIdsToMove), date);
         if (selectedDate) {
           await loadTrades(page, pageSize, selectedDate);
         } else {
@@ -2231,26 +2251,32 @@ export default function Home() {
         await loadAggregateStats();
         await loadSelectedExtendedWidgetData();
       } else {
-        const realizedPnl = computePnl(payload);
         const now = new Date().toISOString();
         const rate = summary?.cadToUsdRate;
         const fxDate = summary?.fxDate;
         setTrades((prev) => {
-          const next = prev.map((item) =>
-            item.id === trade.id
-              ? {
-                  ...item,
-                  ...payload,
-                  accountId: payload.accountId ?? null,
-                  optionType: payload.optionType ?? null,
-                  strikePrice: payload.strikePrice ?? null,
-                  expiryDate: payload.expiryDate ?? null,
-                  notes: payload.notes ?? null,
-                  realizedPnl,
-                  updatedAt: now,
-                }
-              : item
-          );
+          const next = prev.map((item) => {
+            if (!tradeIdsToMove.has(item.id)) {
+              return item;
+            }
+            // Same rule as the API: an option expiring on its close date keeps its expiry on the close date.
+            const expiryFollowsClose = item.assetType === "OPTION" && item.expiryDate === item.closedAt;
+            const payload = tradeToPayload(item, {
+              closedAt: date,
+              ...(expiryFollowsClose ? { expiryDate: date } : {}),
+            });
+            return {
+              ...item,
+              ...payload,
+              accountId: payload.accountId ?? null,
+              optionType: payload.optionType ?? null,
+              strikePrice: payload.strikePrice ?? null,
+              expiryDate: payload.expiryDate ?? null,
+              notes: payload.notes ?? null,
+              realizedPnl: computePnl(payload),
+              updatedAt: now,
+            };
+          });
           setSummary(computeSummary(next, calendarMonth, rate, fxDate));
           setAggregateStats(
             buildScopedAggregateStats(
@@ -2677,6 +2703,11 @@ export default function Home() {
           ? 6
           : 4,
   };
+  const calendarMonthMarginFee =
+    displaySummary?.monthly.find((bucket) => bucket.period === calendarMonth)?.marginFee ?? 0;
+  const selectedDateMarginFee = selectedDate
+    ? displaySummary?.daily.find((bucket) => bucket.period === selectedDate)?.marginFee ?? 0
+    : null;
   const dashboardWidgetCards = selectedDashboardWidgets.map((widgetId) => {
     if (widgetId === "TOTAL_REALIZED") {
       return {
@@ -2794,6 +2825,23 @@ export default function Home() {
             accountFilter={dashboardAccountFilter}
             onAccountFilterChange={setDashboardAccountFilter}
             loading={loadingInferredAccountTradeCounts || loadingTradeCountStats}
+          />
+        ),
+      };
+    }
+    if (widgetId === "MARGIN_CHARGED") {
+      return {
+        id: widgetId,
+        node: (
+          <MarginCard
+            title={`Margin Charged (${scopedStatsYear})`}
+            yearMarginFee={displayAggregateStats?.marginFee}
+            month={calendarMonth}
+            monthMarginFee={calendarMonthMarginFee}
+            day={selectedDate}
+            dayMarginFee={selectedDateMarginFee}
+            currency={displayCurrency}
+            loading={loadingStats}
           />
         ),
       };
@@ -2989,6 +3037,12 @@ export default function Home() {
                         }`
                       : ""}
                   </Typography>
+                  {(calendarMarginMode === "combined" || calendarMarginMode === "margin") &&
+                    calendarMonthMarginFee > 0 && (
+                    <Typography variant="body2" color="warning.main">
+                      Margin: {formatMoney(calendarMonthMarginFee, displayCurrency)}
+                    </Typography>
+                  )}
                 </Stack>
                 <Stack direction="row" spacing={1} alignItems="center" sx={{ flexWrap: "wrap", rowGap: 1 }}>
                   {selectedDate && (
@@ -3028,8 +3082,8 @@ export default function Home() {
                 onMonthChange={handleMonthChange}
                 selectedDate={selectedDate}
                 onDateSelect={handleDateSelect}
-                draggingTradeId={draggingTradeId}
-                onTradeDrop={handleDropTradeToDate}
+                draggingTradeIds={draggingTradeIds}
+                onTradeDrop={handleDropTradesToDate}
                 touchDropTargetDate={touchDropTargetDate}
                 valueMode={calendarValueMode}
                 marginMode={calendarMarginMode}
@@ -3135,13 +3189,14 @@ export default function Home() {
             <TradesTable
               trades={filteredTrades}
               accountNamesById={accountNamesById}
+              showClosingMonthMargin={Boolean(user && token)}
               loading={loadingTrades}
               onEdit={handleEditTrade}
               onDelete={handleDeleteTrade}
-              onTradeDragStart={setDraggingTradeId}
-              onTradeDragEnd={() => setDraggingTradeId(null)}
+              onTradeDragStart={setDraggingTradeIds}
+              onTradeDragEnd={() => setDraggingTradeIds([])}
               onTradeTouchDropTargetChange={setTouchDropTargetDate}
-              onTradeTouchDrop={handleDropTradeToDate}
+              onTradeTouchDrop={handleDropTradesToDate}
               sortBy={user && token ? tradeSort.sortBy : undefined}
               sortDirection={user && token ? tradeSort.sortDirection : undefined}
               onSortChange={user && token ? handleTradeSortChange : undefined}
@@ -4170,6 +4225,47 @@ function TaxCard({
             ? "Loading…"
             : `${capitalGainsRate.toFixed(2)}% taxable • ${personalRate.toFixed(2)}% rate • ${pnlLabel}`}
         </Typography>
+      </CardContent>
+    </Card>
+  );
+}
+
+function MarginCard({
+  title,
+  yearMarginFee,
+  month,
+  monthMarginFee,
+  day,
+  dayMarginFee,
+  currency,
+  loading,
+}: {
+  title: string;
+  yearMarginFee?: number | null;
+  month: string;
+  monthMarginFee: number;
+  day: string | null;
+  dayMarginFee: number | null;
+  currency: Currency;
+  loading?: boolean;
+}) {
+  return (
+    <Card variant="outlined" sx={{ height: "100%" }}>
+      <CardContent>
+        <Typography variant="overline" color="text.secondary">
+          {title}
+        </Typography>
+        <Typography variant="h5" fontWeight={800} color={yearMarginFee ? "warning.main" : "text.primary"}>
+          {loading ? "…" : yearMarginFee != null ? formatMoney(yearMarginFee, currency) : "—"}
+        </Typography>
+        <Typography variant="body2" color="text.secondary">
+          {month}: {formatMoney(monthMarginFee, currency)}
+        </Typography>
+        {day && dayMarginFee != null && (
+          <Typography variant="body2" color="text.secondary">
+            {day}: {formatMoney(dayMarginFee, currency)}
+          </Typography>
+        )}
       </CardContent>
     </Card>
   );

@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { clearCsrfToken } from "../api/client";
-import { downloadTaxYearExport } from "../api/reports";
+import { downloadTaxReportExport } from "../api/reports";
 
 type SentRequest = { url: string; init?: RequestInit };
 
@@ -23,7 +23,7 @@ function mockExportResponse(responseHeaders: Record<string, string>) {
   return sentRequests;
 }
 
-describe("downloadTaxYearExport", () => {
+describe("downloadTaxReportExport", () => {
   beforeEach(() => {
     clearCsrfToken();
     vi.restoreAllMocks();
@@ -31,25 +31,25 @@ describe("downloadTaxYearExport", () => {
 
   it("names the file from the Content-Disposition header the API exposes", async () => {
     const sentRequests = mockExportResponse({
-      "Content-Disposition": 'attachment; filename="tradelog-2025-dispositions-server.csv"',
+      "Content-Disposition": 'attachment; filename="tradelog-2025-dispositions-ibkr-AAPL.csv"',
     });
 
-    const download = await downloadTaxYearExport(2025, {
+    const download = await downloadTaxReportExport({
       reportType: "DISPOSITIONS",
-      filters: { symbols: ["AAPL"] },
+      filters: { taxYear: 2025, accountIds: ["account-1"], symbols: ["AAPL"] },
       includeNotes: false,
     });
 
-    expect(download.filename).toBe("tradelog-2025-dispositions-server.csv");
+    expect(download.filename).toBe("tradelog-2025-dispositions-ibkr-AAPL.csv");
     expect(await download.blob.text()).toBe("trade_id,description\r\n");
     expect(sentRequests).toHaveLength(1);
     const [{ url, init }] = sentRequests;
-    expect(url).toMatch(/\/reports\/tax-years\/2025\/exports$/);
+    expect(url).toMatch(/\/reports\/exports$/);
     expect(init?.method).toBe("POST");
     expect(new Headers(init?.headers).get("Accept")).toBe("text/csv, application/json");
     expect(JSON.parse(String(init?.body))).toEqual({
       reportType: "DISPOSITIONS",
-      filters: { symbols: ["AAPL"] },
+      filters: { taxYear: 2025, accountIds: ["account-1"], symbols: ["AAPL"] },
       includeNotes: false,
     });
   });
@@ -57,8 +57,25 @@ describe("downloadTaxYearExport", () => {
   it("falls back to the server's naming scheme without the header", async () => {
     mockExportResponse({});
 
-    const download = await downloadTaxYearExport(2024, { reportType: "REPURCHASE_REVIEW" });
+    const yearDownload = await downloadTaxReportExport({
+      reportType: "REPURCHASE_REVIEW",
+      filters: { taxYear: 2024 },
+    });
+    const allYearsDownload = await downloadTaxReportExport({ reportType: "ANNUAL_SUMMARY" });
 
-    expect(download.filename).toBe("tradelog-2024-repurchase-review.csv");
+    expect(yearDownload.filename).toBe("tradelog-2024-repurchase-review.csv");
+    expect(allYearsDownload.filename).toBe("tradelog-all-years-annual-summary.csv");
+  });
+
+  it("asks for a PDF and falls back to a .pdf name for the PDF report", async () => {
+    const sentRequests = mockExportResponse({});
+
+    const download = await downloadTaxReportExport({
+      reportType: "PDF_REPORT",
+      filters: { taxYear: 2025, symbols: ["AAPL"] },
+    });
+
+    expect(download.filename).toBe("tradelog-2025-report.pdf");
+    expect(new Headers(sentRequests[0].init?.headers).get("Accept")).toBe("application/pdf, application/json");
   });
 });

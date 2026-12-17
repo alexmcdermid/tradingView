@@ -109,7 +109,7 @@ describe("requestBlob", () => {
       return csvResponse('attachment; filename="tradelog-2025-trade-ledger.csv"');
     });
 
-    const result = await requestBlob("/reports/tax-years/2025/exports", {
+    const result = await requestBlob("/reports/exports", {
       method: "POST",
       body: "{}",
     });
@@ -127,7 +127,7 @@ describe("requestBlob", () => {
       )
     );
 
-    const result = await requestBlob("/reports/tax-years/2025/exports");
+    const result = await requestBlob("/reports/exports");
 
     expect(result.filename).toBe("tradelog-2025-dispositions.csv");
   });
@@ -168,7 +168,7 @@ describe("requestBlob", () => {
         })
     );
 
-    const download = requestBlob("/reports/tax-years/2025/exports", { method: "POST", body: "{}" });
+    const download = requestBlob("/reports/exports", { method: "POST", body: "{}" });
 
     await expect(download).rejects.toBeInstanceOf(ApiError);
     await expect(download).rejects.toMatchObject({

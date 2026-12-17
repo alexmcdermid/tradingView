@@ -129,6 +129,7 @@ describe("Admin", () => {
     expect(mockFetchUsers).toHaveBeenCalledTimes(1);
     });
     expect(screen.getAllByText("admin@example.com")).toHaveLength(2);
+    expect(screen.getByRole("link", { name: "Tax reports" })).toHaveAttribute("href", "/reports");
   });
 
   it("loads trade history for a selected user", async () => {

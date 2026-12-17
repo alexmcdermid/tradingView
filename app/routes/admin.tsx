@@ -149,14 +149,21 @@ export default function Admin() {
             Admin
           </Typography>
           <Box sx={{ flexGrow: 1 }} />
-          <Button
-            component={RouterLink}
-            to="/"
-            variant="outlined"
-            size="small"
-          >
-            Back to app
-          </Button>
+          <Stack direction="row" spacing={1}>
+            {user && (
+              <Button component={RouterLink} to="/reports" variant="contained" size="small">
+                Tax reports
+              </Button>
+            )}
+            <Button
+              component={RouterLink}
+              to="/"
+              variant="outlined"
+              size="small"
+            >
+              Back to app
+            </Button>
+          </Stack>
         </Toolbar>
       </AppBar>
       <Container maxWidth="lg" sx={{ py: 3 }}>

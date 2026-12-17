@@ -32,14 +32,16 @@ export const computeTradeNotional = (
   return Number.isFinite(notional) ? notional : null;
 };
 
-export const computeMarginFee = (inputs: {
+type MarginFeeInputs = {
   entryPrice?: number | null;
   quantity?: number | null;
   assetType?: AssetType | null;
   marginRate?: number | null;
   openedAt?: string | null;
   closedAt?: string | null;
-}) => {
+};
+
+export const computeMarginFee = (inputs: MarginFeeInputs) => {
   const rate = inputs.marginRate ?? 0;
   if (!Number.isFinite(rate) || rate <= 0) return 0;
   const notional = computeTradeNotional(inputs.entryPrice, inputs.quantity, inputs.assetType);
@@ -48,6 +50,34 @@ export const computeMarginFee = (inputs: {
   if (!days || days <= 0) return 0;
   const fee = (notional * rate * days) / (100 * DAYS_IN_YEAR);
   return Number.isFinite(fee) ? Number(fee.toFixed(2)) : 0;
+};
+
+const computeMarginFeeForPeriod = (
+  inputs: MarginFeeInputs,
+  startInclusive: string,
+  endExclusive: string,
+  exchangeRate: number
+) => {
+  const { openedAt, closedAt } = inputs;
+  if (!openedAt || !closedAt || !inputs.marginRate) return 0;
+  if (openedAt >= endExclusive || closedAt <= startInclusive) return 0;
+
+  // Use cumulative cents at each boundary so extending the close date leaves past years unchanged.
+  const centsBefore = (boundary: string) => {
+    if (openedAt >= boundary) return 0;
+    const accrued = computeMarginFee({ ...inputs, closedAt: closedAt < boundary ? closedAt : boundary });
+    return Math.round(Math.round(accrued * 100) * exchangeRate);
+  };
+  return (centsBefore(endExclusive) - centsBefore(startInclusive)) / 100;
+};
+
+export const computeAnnualMarginFee = (inputs: MarginFeeInputs, year: number, exchangeRate = 1) =>
+  computeMarginFeeForPeriod(inputs, `${year}-01-01`, `${year + 1}-01-01`, exchangeRate);
+
+export const computeClosingMonthMarginFee = (inputs: MarginFeeInputs, exchangeRate = 1) => {
+  if (!inputs.closedAt) return 0;
+  const monthStart = `${inputs.closedAt.slice(0, 7)}-01`;
+  return computeMarginFeeForPeriod(inputs, monthStart, inputs.closedAt, exchangeRate);
 };
 
 export const computeRealizedPnl = (inputs: {

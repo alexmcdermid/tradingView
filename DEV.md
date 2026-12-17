@@ -86,13 +86,11 @@ Keep browser session auth same-site. The intended topology is `https://dev.trade
 
 ## Tax reports
 
-`/reports` (`app/routes/reports.tsx`) is the tax year pass workspace. A tax year pass is a one-time Stripe purchase per calendar tax year, with no subscription. The page lists tax years, starts checkout for a locked year through the backend's Stripe Payment Link, confirms the purchase on return (`/reports?checkout=success`), then shows the annual summary and the four CSV exports for an unlocked year. Entry points are the **Tax reports** header button and account menu item on the home page.
+`/reports` (`app/routes/reports.tsx`) shows summaries and accountant exports of your own closed trades. Pick a tax year, any accounts (including **Unassigned**), any symbols, or leave a filter empty for everything; every filter applies to the summary and to each export. The summary includes a **Positions** round-up per symbol, stock or option type, and side (average buy and sell prices, totals bought and sold, premium collected on short options, average P/L per trade and per share or contract). Exports are a PDF report and CSVs: trade ledger, dispositions, annual summary, position summary and repurchase review. Entry points are the **Tax reports** header button and account menu item on the home page, and a button on the Admin page.
 
-The page needs the backend billing and reports API (`/api/v1/billing/tax-year-passes`, `/api/v1/reports/tax-years`). When the backend has no Payment Link configured, every year stays locked and the page shows "Checkout is not available yet".
+A tax year pass is a one-time Stripe purchase per calendar tax year, with no subscription. A locked year shows an unlock panel that starts checkout through the backend's Stripe Payment Link; the page confirms the purchase on return (`/reports?checkout=success`) and lists past purchases. Admins (`profile.admin`, from the backend's admin email list) read every year without a pass and also get **All years**. When the backend has no Payment Link configured, every year stays locked for non-admins and the page shows "Checkout is not available yet".
 
-Downloads take their filename from the server's `Content-Disposition` header, which the API exposes to the browser through CORS (`Access-Control-Expose-Headers`). A response without that header falls back to the same `tradelog-<year>-<report>.csv` name.
-
-The Stripe setup, the local webhook flow with `stripe listen`, test cards, and a SQL snippet that unlocks a year without Stripe are in the backend repo at `transaction-api/docs/tax-year-pass.md`.
+Downloads take their filename from the server's `Content-Disposition` header, which names the year and filters (for example `tradelog-2025-trade-ledger-ibkr-AAPL.csv`). The API exposes that header through CORS; a response without it falls back to `tradelog-<year or all-years>-<report>.<csv|pdf>`. The API contract is in the backend repo at `transaction-api/docs/tax-reports.md`; the Stripe setup, the local webhook flow with `stripe listen`, test cards, and a SQL snippet that unlocks a year without Stripe are in `transaction-api/docs/tax-year-pass.md`.
 
 ## SSR Security
 
@@ -112,7 +110,7 @@ app/
 │   ├── client.ts     # Fetch client, session credentials, CSRF handling
 │   ├── auth.ts       # Session login/logout API calls
 │   ├── billing.ts    # Tax year pass purchases and checkout
-│   ├── reports.ts    # Tax year overview, summary and CSV exports
+│   ├── reports.ts    # Tax report overview, summary and exports
 │   ├── trades.ts     # Trade API calls
 │   ├── users.ts      # User API calls
 │   └── types.ts      # TypeScript interfaces
@@ -304,6 +302,20 @@ Production public DNS currently treats `<prod-frontend-origin>` as canonical. Th
 4. **Deploy** — Update App Runner service
 
 Manual prod deploys triggered via GitHub Actions `workflow_dispatch`.
+
+### AI PR Review
+
+Comment on a PR to get an AI code review: a summary plus inline comments, like Copilot's reviewer. It only comments, never approves or blocks.
+
+```text
+/ai-review [light|standard|deep|security] [anthropic|openai|both]
+```
+
+- The workflow calls the shared [alexmcdermid/ai-review](https://github.com/alexmcdermid/ai-review) action at `@main`. Tiers, models, and prices live there, in `REVIEW_TIERS`; its [architecture doc](https://github.com/alexmcdermid/ai-review/blob/main/docs/architecture.md) describes each tier.
+- Defaults to `standard` with both providers. Override with the action's `default-tier` and `default-providers` inputs in `.github/workflows/ai-review.yml`.
+- Only the repo owner can trigger it. Comments from anyone else, collaborators and bots included, are ignored. Each review's footer shows the model, tokens, and estimated cost.
+- Secrets: `ANTHROPIC_REVIEWER_API_KEY` and `OPENAI_API_REVIEWER_KEY`. They are dedicated keys, so review spend shows separately in each provider's usage console.
+- Comment-triggered workflows run from `main`, so workflow changes take effect after merge.
 
 ## Tech Stack Details
 

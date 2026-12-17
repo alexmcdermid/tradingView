@@ -6,6 +6,7 @@ import LockOpenIcon from "@mui/icons-material/LockOpen";
 import LockOutlinedIcon from "@mui/icons-material/LockOutlined";
 import {
   Alert,
+  Autocomplete,
   Box,
   Button,
   Checkbox,
@@ -34,22 +35,29 @@ import {
   Toolbar,
   Typography,
 } from "@mui/material";
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type Key, type ReactNode } from "react";
 import { Link as RouterLink, useNavigate, useSearchParams } from "react-router";
 import { fetchTaxYearPasses, startTaxYearCheckout } from "../api/billing";
 import { ApiError } from "../api/client";
-import { downloadTaxYearExport, fetchAnnualSummary, fetchTaxYearOverview } from "../api/reports";
+import {
+  downloadTaxReportExport,
+  fetchTaxReportSummary,
+  fetchTaxYearOverview,
+} from "../api/reports";
 import type {
-  AnnualSummary,
   AssetType,
   Currency,
-  ReportFilters,
+  MarginInterestAccrued,
+  PositionSummaryRow,
   SummaryRow,
+  TaxReportExportType,
+  TaxReportFilters,
+  TaxReportInstrument,
+  TaxReportSummary,
   TaxYearOverview,
   TaxYearOverviewItem,
   TaxYearPass,
   TaxYearPassStatus,
-  TaxYearReportType,
   TradeDirection,
   TradingAccount,
 } from "../api/types";
@@ -57,10 +65,12 @@ import { listUserAccounts } from "../api/users";
 import { useAuth } from "../auth/AuthProvider";
 import type { Route } from "./+types/reports";
 
-export const PENDING_CHECKOUT_YEAR_STORAGE_KEY = "tradelog:pending-tax-year-checkout";
-
 export const EXPORT_DISCLOSURE =
   "Exports summarize trades recorded in tradelog. They are not official tax slips, tax filings, or tax advice. Amounts are in each trade's recorded currency, with no exchange-rate conversion.";
+
+export const ALL_YEARS = "all";
+export const UNASSIGNED_ACCOUNT = "__UNASSIGNED__";
+export const PENDING_CHECKOUT_YEAR_STORAGE_KEY = "tradelog:pending-tax-year-checkout";
 
 const CHECKOUT_POLL_INTERVAL_MS = 2_000;
 const CHECKOUT_POLL_MAX_ATTEMPTS = 30;
@@ -68,52 +78,15 @@ const CHECKOUT_POLL_MAX_ATTEMPTS = 30;
 const CHECKOUT_REDIRECT_RECOVERY_MS = 10_000;
 // paidAt is server time, so the window also absorbs a skewed device clock in either direction.
 const RECENT_PAYMENT_WINDOW_MS = 5 * 60_000;
-const SYMBOLS_INPUT_DEBOUNCE_MS = 400;
+
 // Safari can cancel a download whose object URL is revoked in the same task as the click.
 const OBJECT_URL_REVOKE_DELAY_MS = 10_000;
 const TOP_SYMBOL_ROW_COUNT = 10;
+const MAX_SYMBOL_LENGTH = 12;
 const COMPACT_TABLE_SX = { "& .MuiTableCell-root": { px: { xs: 1, sm: 2 } } };
 
+type YearSelection = number | typeof ALL_YEARS;
 type SelectOption<T extends string> = { value: T; label: string };
-
-const ASSET_TYPE_OPTIONS: SelectOption<AssetType>[] = [
-  { value: "STOCK", label: "Stocks" },
-  { value: "OPTION", label: "Options" },
-];
-
-const CURRENCY_OPTIONS: SelectOption<Currency>[] = [
-  { value: "USD", label: "USD" },
-  { value: "CAD", label: "CAD" },
-];
-
-const DIRECTION_OPTIONS: SelectOption<TradeDirection>[] = [
-  { value: "LONG", label: "Long" },
-  { value: "SHORT", label: "Short" },
-];
-
-const TAX_YEAR_EXPORTS: { reportType: TaxYearReportType; name: string; description: string }[] = [
-  {
-    reportType: "TRADE_LEDGER",
-    name: "Trade ledger",
-    description: "Every closed trade as recorded, with fees, margin interest and recorded realized P/L.",
-  },
-  {
-    reportType: "DISPOSITIONS",
-    name: "Dispositions",
-    description: "Proceeds and cost for each closed trade in taxable accounts, for your accountant.",
-  },
-  {
-    reportType: "ANNUAL_SUMMARY",
-    name: "Annual summary",
-    description: "Totals by month, account, symbol, asset type and tax treatment in one file.",
-  },
-  {
-    reportType: "REPURCHASE_REVIEW",
-    name: "Repurchase review",
-    description:
-      "A review list of losses with a same-symbol position opened within 30 days. No adjustments are applied.",
-  },
-];
 
 // A checkout the user abandoned stays PENDING, so it is not a purchase.
 type PurchaseHistoryStatus = Exclude<TaxYearPassStatus, "PENDING">;
@@ -138,38 +111,93 @@ type CheckoutReturn =
   | { phase: "paid"; taxYear: number }
   | { phase: "timeout" };
 
+const ASSET_TYPE_OPTIONS: SelectOption<AssetType>[] = [
+  { value: "STOCK", label: "Stocks" },
+  { value: "OPTION", label: "Options" },
+];
+
+const CURRENCY_OPTIONS: SelectOption<Currency>[] = [
+  { value: "USD", label: "USD" },
+  { value: "CAD", label: "CAD" },
+];
+
+const DIRECTION_OPTIONS: SelectOption<TradeDirection>[] = [
+  { value: "LONG", label: "Long" },
+  { value: "SHORT", label: "Short" },
+];
+
+const INSTRUMENT_LABELS: Record<TaxReportInstrument, string> = {
+  STOCK: "Stock",
+  OPTION_CALL: "Call",
+  OPTION_PUT: "Put",
+};
+
+const DIRECTION_LABELS: Record<TradeDirection, string> = {
+  LONG: "Long",
+  SHORT: "Short",
+};
+
+const TAX_REPORT_EXPORTS: {
+  reportType: TaxReportExportType;
+  name: string;
+  description: string;
+  format: "PDF" | "CSV";
+}[] = [
+  {
+    reportType: "PDF_REPORT",
+    name: "PDF report",
+    description:
+      "The summary as a printable report: totals, margin interest, position round-ups, and breakdowns by period and account.",
+    format: "PDF",
+  },
+  {
+    reportType: "TRADE_LEDGER",
+    name: "Trade ledger",
+    description: "Every closed trade as recorded, with fees, margin interest and recorded realized P/L.",
+    format: "CSV",
+  },
+  {
+    reportType: "DISPOSITIONS",
+    name: "Dispositions",
+    description: "Proceeds and cost for each closed trade in taxable accounts, for your accountant.",
+    format: "CSV",
+  },
+  {
+    reportType: "ANNUAL_SUMMARY",
+    name: "Annual summary",
+    description:
+      "Totals by year, month, account, symbol, asset type and tax treatment, plus margin interest accrued, in one file.",
+    format: "CSV",
+  },
+  {
+    reportType: "POSITION_SUMMARY",
+    name: "Position summary",
+    description:
+      "One row per symbol, stock or option type, and side: average buy and sell prices, totals bought and sold, and average P/L.",
+    format: "CSV",
+  },
+  {
+    reportType: "REPURCHASE_REVIEW",
+    name: "Repurchase review",
+    description:
+      "A review list of losses with a same-symbol position opened within 30 days. No adjustments are applied.",
+    format: "CSV",
+  },
+];
+
 export function meta({}: Route.MetaArgs) {
   return [
     { title: "Tax reports | tradelog" },
     {
       name: "description",
-      content: "Annual summaries and accountant exports, unlocked with a one-time tax year pass.",
+      content:
+        "Summaries and accountant exports by tax year, account and symbol, unlocked with a one-time tax year pass.",
     },
   ];
 }
 
-function useDebouncedValue<T>(value: T, delayMs: number) {
-  const [debouncedValue, setDebouncedValue] = useState(value);
-  useEffect(() => {
-    const timer = setTimeout(() => setDebouncedValue(value), delayMs);
-    return () => clearTimeout(timer);
-  }, [value, delayMs]);
-  return debouncedValue;
-}
-
 function parseTaxYear(value: string | null) {
   return value && /^\d{4}$/.test(value) ? Number(value) : null;
-}
-
-function parseSymbolsInput(value: string) {
-  return Array.from(
-    new Set(
-      value
-        .split(/[\s,]+/)
-        .map((symbol) => symbol.trim().toUpperCase())
-        .filter(Boolean)
-    )
-  );
 }
 
 function readPendingCheckoutYear() {
@@ -214,27 +242,59 @@ function isPurchaseHistoryPass(pass: TaxYearPass): pass is PurchaseHistoryPass {
   return pass.status !== "PENDING";
 }
 
-function resolveSelectedTaxYear(
+function isHttpsUrl(value: unknown): value is string {
+  if (typeof value !== "string") {
+    return false;
+  }
+  try {
+    return new URL(value).protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+function parseYearSelection(value: string | null): YearSelection | null {
+  if (value === ALL_YEARS) {
+    return ALL_YEARS;
+  }
+  return value && /^\d{4}$/.test(value) ? Number(value) : null;
+}
+
+function normalizeSymbols(symbols: string[]) {
+  return Array.from(
+    new Set(
+      symbols
+        .flatMap((symbol) => symbol.split(/[\s,]+/))
+        .map((symbol) => symbol.trim().toUpperCase())
+        .filter((symbol) => symbol.length > 0 && symbol.length <= MAX_SYMBOL_LENGTH)
+    )
+  );
+}
+
+function resolveYearSelection(
   overview: TaxYearOverview,
-  selectedYear: number | null,
-  requestedYear: number | null
-) {
-  const isListed = (year: number | null): year is number =>
-    year !== null && overview.years.some((item) => item.taxYear === year);
-  if (isListed(selectedYear)) {
+  selectedYear: YearSelection | null,
+  requestedYear: YearSelection | null
+): YearSelection {
+  // All years is admin-only; a tax year pass covers one year.
+  const isAvailable = (year: YearSelection | null): year is YearSelection =>
+    year === ALL_YEARS
+      ? overview.allYearsUnlocked
+      : year !== null && overview.years.some((item) => item.taxYear === year);
+  if (isAvailable(selectedYear)) {
     return selectedYear;
   }
-  if (isListed(requestedYear)) {
+  if (isAvailable(requestedYear)) {
     return requestedYear;
   }
-  // The current year is still in progress, so a user who hasn't bought a year most likely wants
-  // the newest finished one. A pass for one year never unlocks another.
-  const newestFinishedYearWithTrades = overview.years.find(
-    (item) => item.taxYear < overview.currentTaxYear && item.closedTradeCount > 0
-  )?.taxYear;
+  // The current year is still in progress, so tax work most likely wants the newest finished one,
+  // preferably one the reader can already open. A pass for one year never unlocks another.
+  const isFinishedWithTrades = (item: TaxYearOverviewItem) =>
+    item.taxYear < overview.currentTaxYear && item.closedTradeCount > 0;
   return (
+    overview.years.find((item) => item.unlocked && isFinishedWithTrades(item))?.taxYear ??
     overview.years.find((item) => item.unlocked)?.taxYear ??
-    newestFinishedYearWithTrades ??
+    overview.years.find(isFinishedWithTrades)?.taxYear ??
     overview.currentTaxYear
   );
 }
@@ -245,17 +305,6 @@ function isUnauthorized(error: unknown) {
 
 function errorMessage(error: unknown, fallback: string) {
   return error instanceof Error && error.message ? error.message : fallback;
-}
-
-function isHttpsUrl(value: unknown): value is string {
-  if (typeof value !== "string") {
-    return false;
-  }
-  try {
-    return new URL(value).protocol === "https:";
-  } catch {
-    return false;
-  }
 }
 
 function saveBlob(blob: Blob, filename: string) {
@@ -277,6 +326,11 @@ function formatMoney(value: number, currency: string) {
   })} ${currency}`;
 }
 
+// Option and stock prices keep up to 4 decimals, like the recorded prices.
+function formatPrice(value: number) {
+  return value.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 });
+}
+
 function formatMinorUnits(amount: number, currency: string) {
   try {
     const formatter = new Intl.NumberFormat(undefined, { style: "currency", currency });
@@ -285,6 +339,10 @@ function formatMinorUnits(amount: number, currency: string) {
   } catch {
     return `${(amount / 100).toFixed(2)} ${currency}`;
   }
+}
+
+function formatInstantDate(instant: string) {
+  return new Intl.DateTimeFormat(undefined, { dateStyle: "medium" }).format(new Date(instant));
 }
 
 function formatWinRate(row: SummaryRow) {
@@ -312,22 +370,38 @@ function formatMonthLabel(row: SummaryRow) {
   );
 }
 
-function formatInstantDate(instant: string) {
-  return new Date(instant).toLocaleDateString(undefined, {
-    year: "numeric",
-    month: "short",
-    day: "numeric",
-  });
+function formatClosedTradeCount(count: number) {
+  return `${count.toLocaleString()} closed ${count === 1 ? "trade" : "trades"}`;
 }
 
-function formatClosedTradeCount(count: number) {
-  return `${count.toLocaleString()} closed trade${count === 1 ? "" : "s"}`;
+function formatYearSelection(year: YearSelection) {
+  return year === ALL_YEARS ? "all years" : String(year);
 }
 
 function pnlColor(value: number) {
-  if (value > 0) return "success.main";
-  if (value < 0) return "error.main";
+  if (value > 0) {
+    return "success.main";
+  }
+  if (value < 0) {
+    return "error.main";
+  }
   return "text.primary";
+}
+
+// "2025 · IBKR, Unassigned · AAPL, MSFT", so the export buttons say what they will download.
+function describeSelection(
+  year: YearSelection,
+  accountLabels: string[],
+  symbols: string[],
+  otherFilterCount: number
+) {
+  const parts = [year === ALL_YEARS ? "All years" : String(year)];
+  parts.push(accountLabels.length > 0 ? accountLabels.join(", ") : "All accounts");
+  parts.push(symbols.length > 0 ? symbols.join(", ") : "All symbols");
+  if (otherFilterCount > 0) {
+    parts.push(`${otherFilterCount} more ${otherFilterCount === 1 ? "filter" : "filters"}`);
+  }
+  return parts.join(" · ");
 }
 
 export default function Reports() {
@@ -335,7 +409,7 @@ export default function Reports() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const isSignedIn = Boolean(user && token);
-  const requestedYear = parseTaxYear(searchParams.get("year"));
+  const requestedYear = parseYearSelection(searchParams.get("year"));
   const checkoutParam = searchParams.get("checkout");
 
   const [overview, setOverview] = useState<TaxYearOverview | null>(null);
@@ -344,56 +418,79 @@ export default function Reports() {
   const [passesError, setPassesError] = useState<string | null>(null);
   const [accounts, setAccounts] = useState<TradingAccount[]>([]);
   const [accountsError, setAccountsError] = useState<string | null>(null);
-  const [selectedYear, setSelectedYear] = useState<number | null>(null);
+  const [selectedYear, setSelectedYear] = useState<YearSelection | null>(null);
   const [sessionExpired, setSessionExpired] = useState(false);
   const [checkoutReturn, setCheckoutReturn] = useState<CheckoutReturn | null>(null);
   const [checkoutStartingYear, setCheckoutStartingYear] = useState<number | null>(null);
   const [checkoutError, setCheckoutError] = useState<string | null>(null);
-  const [summary, setSummary] = useState<AnnualSummary | null>(null);
+  const [summary, setSummary] = useState<TaxReportSummary | null>(null);
   const [summaryLoading, setSummaryLoading] = useState(false);
   const [summaryError, setSummaryError] = useState<string | null>(null);
   const [summaryReloadCount, setSummaryReloadCount] = useState(0);
-  // Tagged with its year, so a download that fails after a year switch stays with its own year.
-  const [downloadError, setDownloadError] = useState<{ taxYear: number; message: string } | null>(
-    null
-  );
-  const [downloadingReportTypes, setDownloadingReportTypes] = useState<TaxYearReportType[]>([]);
-  const downloadsInFlightRef = useRef(new Set<TaxYearReportType>());
+  const [downloadError, setDownloadError] = useState<string | null>(null);
+  const [downloadingReportTypes, setDownloadingReportTypes] = useState<TaxReportExportType[]>([]);
+  const downloadsInFlightRef = useRef(new Set<TaxReportExportType>());
   const overviewRequestIdRef = useRef(0);
   const passesRequestIdRef = useRef(0);
   const unmountedRef = useRef(false);
   const checkoutRecoveryTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
-  const [accountIds, setAccountIds] = useState<string[]>([]);
-  const [includeUnassigned, setIncludeUnassigned] = useState(true);
-  const [symbolsInput, setSymbolsInput] = useState("");
+  // Account selection holds account ids plus UNASSIGNED_ACCOUNT, like the trade list's filter.
+  const [accountSelection, setAccountSelection] = useState<string[]>([]);
+  const [symbols, setSymbols] = useState<string[]>([]);
   const [assetTypes, setAssetTypes] = useState<AssetType[]>([]);
   const [currencies, setCurrencies] = useState<Currency[]>([]);
   const [directions, setDirections] = useState<TradeDirection[]>([]);
   const [includeNotes, setIncludeNotes] = useState(false);
-  const debouncedSymbolsInput = useDebouncedValue(symbolsInput, SYMBOLS_INPUT_DEBOUNCE_MS);
 
-  const buildReportFilters = (symbols: string): ReportFilters => ({
-    accountIds,
-    includeUnassigned,
-    symbols: parseSymbolsInput(symbols),
-    assetTypes,
-    currencies,
-    directions,
-  });
-  // A value key, so edits that parse to the same filters (like a trailing comma) don't refetch.
-  const summaryFiltersKey = JSON.stringify(buildReportFilters(debouncedSymbolsInput));
-
-  const selectedTaxYear = overview
-    ? resolveSelectedTaxYear(overview, selectedYear, requestedYear)
-    : null;
-  const selectedItem = overview?.years.find((item) => item.taxYear === selectedTaxYear) ?? null;
-  const selectedYearUnlocked = selectedItem?.unlocked ?? false;
-  const confirmingTaxYear =
-    checkoutReturn?.phase === "confirming" ? checkoutReturn.taxYear : null;
+  const yearSelection = overview ? resolveYearSelection(overview, selectedYear, requestedYear) : null;
+  const selectedItem =
+    overview && yearSelection !== ALL_YEARS
+      ? overview.years.find((item) => item.taxYear === yearSelection) ?? null
+      : null;
+  const selectionUnlocked =
+    yearSelection === ALL_YEARS ? Boolean(overview?.allYearsUnlocked) : Boolean(selectedItem?.unlocked);
+  const confirmingTaxYear = checkoutReturn?.phase === "confirming" ? checkoutReturn.taxYear : null;
   // A retried FAILED pass stays FAILED until its webhook lands, so don't call that payment failed yet.
   const awaitingCheckoutConfirmation =
     checkoutReturn?.phase === "confirming" || checkoutReturn?.phase === "timeout";
+
+  const reportFilters: TaxReportFilters = {
+    taxYear: yearSelection === ALL_YEARS ? null : yearSelection,
+    accountIds: accountSelection.filter((value) => value !== UNASSIGNED_ACCOUNT),
+    includeUnassigned: accountSelection.includes(UNASSIGNED_ACCOUNT),
+    symbols,
+    assetTypes,
+    currencies,
+    directions,
+  };
+  // A value key, so a re-render with equal filters doesn't refetch.
+  const reportFiltersKey = JSON.stringify(reportFilters);
+
+  const accountOptions = useMemo<SelectOption<string>[]>(
+    () => [
+      ...accounts.map((account) => ({ value: account.id, label: account.name })),
+      { value: UNASSIGNED_ACCOUNT, label: "Unassigned" },
+    ],
+    [accounts]
+  );
+  const symbolOptions = useMemo(() => {
+    if (!overview || yearSelection === null) {
+      return [];
+    }
+    const years =
+      yearSelection === ALL_YEARS
+        ? overview.years
+        : overview.years.filter((item) => item.taxYear === yearSelection);
+    return Array.from(new Set(years.flatMap((item) => item.symbols))).sort();
+  }, [overview, yearSelection]);
+  const allYearsTradeCount =
+    overview?.years.reduce((total, item) => total + item.closedTradeCount, 0) ?? 0;
+  const otherFilterCount = assetTypes.length + currencies.length + directions.length;
+  const hasFilters = accountSelection.length > 0 || symbols.length > 0 || otherFilterCount > 0;
+  const accountLabels = accountSelection.map(
+    (value) => accountOptions.find((option) => option.value === value)?.label ?? "Deleted account"
+  );
 
   const handleUnauthorized = useCallback(() => {
     setSessionExpired(true);
@@ -455,7 +552,7 @@ export default function Reports() {
       setPassesError(null);
       setAccounts([]);
       setAccountsError(null);
-      setAccountIds([]);
+      setAccountSelection([]);
       setSelectedYear(null);
       setCheckoutReturn(null);
       return;
@@ -474,7 +571,11 @@ export default function Reports() {
       })
       .catch((error: unknown) => {
         if (active) {
-          handleLoadError(error, setAccountsError, "Accounts could not be loaded.");
+          handleLoadError(
+            error,
+            setAccountsError,
+            "Accounts could not be loaded, so the account filter is empty."
+          );
         }
       });
     return () => {
@@ -558,7 +659,7 @@ export default function Reports() {
   // Pin the default so a later refetch (say, after a refund) can't move the selection elsewhere.
   useEffect(() => {
     if (overview && selectedYear === null) {
-      setSelectedYear(resolveSelectedTaxYear(overview, null, requestedYear));
+      setSelectedYear(resolveYearSelection(overview, null, requestedYear));
     }
   }, [overview, requestedYear, selectedYear]);
 
@@ -584,12 +685,12 @@ export default function Reports() {
 
   // Resolves to the message to show for a failed report request, or null when there is none.
   const resolveReportError = useCallback(
-    async (error: unknown, taxYear: number) => {
+    async (error: unknown, taxYear: number | null) => {
       if (isUnauthorized(error)) {
         handleUnauthorized();
         return null;
       }
-      if (error instanceof ApiError && error.status === 403) {
+      if (error instanceof ApiError && error.status === 403 && taxYear !== null) {
         // Either the pass is gone (refund) or a filtered account is not the caller's.
         void loadPasses();
         const latest = await loadOverview();
@@ -609,14 +710,14 @@ export default function Reports() {
 
   useEffect(() => {
     setSummaryError(null);
-    if (!isSignedIn || selectedTaxYear === null || !selectedYearUnlocked) {
+    if (!isSignedIn || yearSelection === null || !selectionUnlocked) {
       setSummary(null);
       return;
     }
     let active = true;
-    const taxYear = selectedTaxYear;
+    const filters = JSON.parse(reportFiltersKey) as TaxReportFilters;
     setSummaryLoading(true);
-    fetchAnnualSummary(taxYear, JSON.parse(summaryFiltersKey) as ReportFilters)
+    fetchTaxReportSummary(filters)
       .then((loadedSummary) => {
         if (active) {
           setSummary(loadedSummary);
@@ -627,7 +728,7 @@ export default function Reports() {
           return;
         }
         setSummary(null);
-        const message = await resolveReportError(error, taxYear);
+        const message = await resolveReportError(error, filters.taxYear ?? null);
         if (active) {
           setSummaryError(message);
         }
@@ -642,16 +743,24 @@ export default function Reports() {
     };
   }, [
     isSignedIn,
+    reportFiltersKey,
     resolveReportError,
-    selectedTaxYear,
-    selectedYearUnlocked,
-    summaryFiltersKey,
+    selectionUnlocked,
     summaryReloadCount,
+    yearSelection,
   ]);
 
-  const handleSelectYear = (taxYear: number) => {
-    setSelectedYear(taxYear);
+  const handleSelectYear = (year: YearSelection) => {
+    setSelectedYear(year);
     setCheckoutError(null);
+  };
+
+  const handleClearFilters = () => {
+    setAccountSelection([]);
+    setSymbols([]);
+    setAssetTypes([]);
+    setCurrencies([]);
+    setDirections([]);
   };
 
   const handleUnlock = async (taxYear: number) => {
@@ -689,25 +798,24 @@ export default function Reports() {
     }
   };
 
-  const handleDownload = async (reportType: TaxYearReportType) => {
-    if (selectedTaxYear === null || downloadsInFlightRef.current.has(reportType)) {
+  const handleDownload = async (reportType: TaxReportExportType) => {
+    if (yearSelection === null || downloadsInFlightRef.current.has(reportType)) {
       return;
     }
-    const taxYear = selectedTaxYear;
     downloadsInFlightRef.current.add(reportType);
     setDownloadingReportTypes(Array.from(downloadsInFlightRef.current));
     setDownloadError(null);
     try {
-      const { blob, filename } = await downloadTaxYearExport(taxYear, {
+      const { blob, filename } = await downloadTaxReportExport({
         reportType,
-        filters: buildReportFilters(symbolsInput),
+        filters: reportFilters,
         includeNotes: reportType === "TRADE_LEDGER" && includeNotes,
       });
       saveBlob(blob, filename);
     } catch (error) {
-      const message = await resolveReportError(error, taxYear);
+      const message = await resolveReportError(error, reportFilters.taxYear ?? null);
       if (message !== null) {
-        setDownloadError({ taxYear, message });
+        setDownloadError(message);
       }
     } finally {
       downloadsInFlightRef.current.delete(reportType);
@@ -715,9 +823,9 @@ export default function Reports() {
     }
   };
 
-  const visibleSummary = summary && summary.taxYear === selectedTaxYear ? summary : null;
-  const visibleDownloadError =
-    downloadError && downloadError.taxYear === selectedTaxYear ? downloadError.message : null;
+  // A summary for other filters stays hidden while the new one loads.
+  const visibleSummary =
+    summary && yearSelection !== null && summary.taxYear === reportFilters.taxYear ? summary : null;
   const purchaseHistory = passes.filter(isPurchaseHistoryPass);
 
   return (
@@ -737,12 +845,17 @@ export default function Reports() {
       <Container maxWidth="lg" sx={{ pb: { xs: 3, md: 5 } }}>
         <Stack spacing={3}>
           <Box>
-            <Typography variant="h4" component="h1" fontWeight={800}>
-              Tax reports
-            </Typography>
+            <Stack direction="row" spacing={1} alignItems="center">
+              <Typography variant="h4" component="h1" fontWeight={800}>
+                Tax reports
+              </Typography>
+              {overview?.allYearsUnlocked && (
+                <Chip label="Admin: all years unlocked" size="small" color="warning" variant="outlined" />
+              )}
+            </Stack>
             <Typography color="text.secondary" sx={{ mt: 0.5 }}>
-              Annual summaries and accountant exports for one tax year at a time. One-time payment
-              per tax year, no subscription.
+              Summaries and accountant exports of your closed trades, by tax year, account and
+              symbol. One-time payment per tax year, no subscription.
             </Typography>
           </Box>
 
@@ -793,9 +906,11 @@ export default function Reports() {
               {overviewError}
             </Alert>
           )}
-          {isSignedIn && !overview && !overviewError && <LinearProgress aria-label="Loading tax years" />}
+          {isSignedIn && !overview && !overviewError && (
+            <LinearProgress aria-label="Loading tax years" />
+          )}
 
-          {isSignedIn && overview && (
+          {isSignedIn && overview && yearSelection !== null && (
             <>
               <Box component="section" aria-labelledby="tax-year-heading">
                 <Typography id="tax-year-heading" variant="h6" component="h2" sx={{ mb: 1.5 }}>
@@ -808,59 +923,79 @@ export default function Reports() {
                     gap: 1.5,
                   }}
                 >
-                  {overview.years.map((item) => (
-                    <TaxYearTile
-                      key={item.taxYear}
-                      item={item}
-                      selected={item.taxYear === selectedTaxYear}
+                  {overview.allYearsUnlocked && (
+                    <YearTile
+                      label="All years"
+                      closedTradeCount={allYearsTradeCount}
+                      selected={yearSelection === ALL_YEARS}
                       // Stripe's page doesn't name the year, so keep the started year on screen.
                       disabled={checkoutStartingYear !== null}
-                      onSelect={handleSelectYear}
+                      onSelect={() => handleSelectYear(ALL_YEARS)}
+                    />
+                  )}
+                  {overview.years.map((item) => (
+                    <YearTile
+                      key={item.taxYear}
+                      label={String(item.taxYear)}
+                      closedTradeCount={item.closedTradeCount}
+                      item={item}
+                      selected={item.taxYear === yearSelection}
+                      disabled={checkoutStartingYear !== null}
+                      onSelect={() => handleSelectYear(item.taxYear)}
                     />
                   ))}
                 </Box>
               </Box>
 
-              {selectedItem &&
-                (selectedItem.unlocked ? (
-                  <Stack spacing={3}>
-                    <ReportFiltersPanel
-                      accounts={accounts}
-                      accountsError={accountsError}
-                      accountIds={accountIds}
-                      onAccountIdsChange={setAccountIds}
-                      includeUnassigned={includeUnassigned}
-                      onIncludeUnassignedChange={setIncludeUnassigned}
-                      symbolsInput={symbolsInput}
-                      onSymbolsInputChange={setSymbolsInput}
-                      assetTypes={assetTypes}
-                      onAssetTypesChange={setAssetTypes}
-                      currencies={currencies}
-                      onCurrenciesChange={setCurrencies}
-                      directions={directions}
-                      onDirectionsChange={setDirections}
-                    />
-                    <SummaryOverview
-                      taxYear={selectedItem.taxYear}
-                      summary={visibleSummary}
-                      loading={summaryLoading}
-                      error={summaryError}
-                      onRetry={() => setSummaryReloadCount((count) => count + 1)}
-                    />
-                    <ExportsPanel
-                      taxYear={selectedItem.taxYear}
-                      downloadingReportTypes={downloadingReportTypes}
-                      includeNotes={includeNotes}
-                      onIncludeNotesChange={setIncludeNotes}
-                      onDownload={(reportType) => void handleDownload(reportType)}
-                      error={visibleDownloadError}
-                      onDismissError={() => setDownloadError(null)}
-                    />
-                    {visibleSummary && visibleSummary.tradeCount > 0 && (
-                      <SummaryBreakdowns summary={visibleSummary} />
+              {selectionUnlocked ? (
+                <>
+                  <ReportFiltersPanel
+                    accountOptions={accountOptions}
+                    accountsError={accountsError}
+                    accountSelection={accountSelection}
+                    onAccountSelectionChange={setAccountSelection}
+                    symbolOptions={symbolOptions}
+                    symbols={symbols}
+                    onSymbolsChange={(nextSymbols) => setSymbols(normalizeSymbols(nextSymbols))}
+                    assetTypes={assetTypes}
+                    onAssetTypesChange={setAssetTypes}
+                    currencies={currencies}
+                    onCurrenciesChange={setCurrencies}
+                    directions={directions}
+                    onDirectionsChange={setDirections}
+                    hasFilters={hasFilters}
+                    onClearFilters={handleClearFilters}
+                  />
+                  <SummaryOverview
+                    yearSelection={yearSelection}
+                    summary={visibleSummary}
+                    loading={summaryLoading}
+                    error={summaryError}
+                    onRetry={() => setSummaryReloadCount((count) => count + 1)}
+                  />
+                  {visibleSummary && visibleSummary.positions.length > 0 && (
+                    <PositionsTable positions={visibleSummary.positions} />
+                  )}
+                  <ExportsPanel
+                    selectionDescription={describeSelection(
+                      yearSelection,
+                      accountLabels,
+                      symbols,
+                      otherFilterCount
                     )}
-                  </Stack>
-                ) : (
+                    downloadingReportTypes={downloadingReportTypes}
+                    includeNotes={includeNotes}
+                    onIncludeNotesChange={setIncludeNotes}
+                    onDownload={(reportType) => void handleDownload(reportType)}
+                    error={downloadError}
+                    onDismissError={() => setDownloadError(null)}
+                  />
+                  {visibleSummary && visibleSummary.tradeCount > 0 && (
+                    <SummaryBreakdowns summary={visibleSummary} />
+                  )}
+                </>
+              ) : (
+                selectedItem && (
                   <UnlockPanel
                     item={selectedItem}
                     overview={overview}
@@ -870,7 +1005,8 @@ export default function Reports() {
                     error={checkoutError}
                     onUnlock={(taxYear) => void handleUnlock(taxYear)}
                   />
-                ))}
+                )
+              )}
             </>
           )}
 
@@ -882,33 +1018,39 @@ export default function Reports() {
   );
 }
 
-function TaxYearTile({
+function YearTile({
+  label,
+  closedTradeCount,
   item,
   selected,
   disabled,
   onSelect,
 }: {
-  item: TaxYearOverviewItem;
+  label: string;
+  closedTradeCount: number;
+  // The tax year's pass state; the All years tile has none.
+  item?: TaxYearOverviewItem;
   selected: boolean;
   disabled: boolean;
-  onSelect: (taxYear: number) => void;
+  onSelect: () => void;
 }) {
-  const processing = !item.unlocked && item.passStatus === "PROCESSING";
-  const statusLabel = item.unlocked ? "Unlocked" : processing ? "Processing" : "Locked";
-  const statusIcon = item.unlocked ? (
-    <LockOpenIcon fontSize="small" color="success" />
-  ) : processing ? (
-    <HourglassTopIcon fontSize="small" color="info" />
-  ) : (
-    <LockOutlinedIcon fontSize="small" color="action" />
-  );
+  const processing = item !== undefined && !item.unlocked && item.passStatus === "PROCESSING";
+  const statusLabel = item === undefined ? null : item.unlocked ? "Unlocked" : processing ? "Processing" : "Locked";
+  const statusIcon =
+    item === undefined ? null : item.unlocked ? (
+      <LockOpenIcon fontSize="small" color="success" />
+    ) : processing ? (
+      <HourglassTopIcon fontSize="small" color="info" />
+    ) : (
+      <LockOutlinedIcon fontSize="small" color="action" />
+    );
 
   return (
     <ToggleButton
-      value={item.taxYear}
+      value={label}
       selected={selected}
       disabled={disabled}
-      onChange={() => onSelect(item.taxYear)}
+      onChange={onSelect}
       color="primary"
       sx={{
         display: "flex",
@@ -927,16 +1069,18 @@ function TaxYearTile({
     >
       <Stack component="span" direction="row" spacing={1} alignItems="center" sx={{ width: "100%" }}>
         <Typography variant="h6" component="span" fontWeight={700} sx={{ flexGrow: 1 }}>
-          {item.taxYear}
+          {label}
         </Typography>
         {statusIcon}
       </Stack>
       <Typography variant="caption" component="span" color="text.secondary" sx={{ display: "block" }}>
-        {formatClosedTradeCount(item.closedTradeCount)}
+        {formatClosedTradeCount(closedTradeCount)}
       </Typography>
-      <Typography variant="caption" component="span" fontWeight={600} sx={{ display: "block" }}>
-        {statusLabel}
-      </Typography>
+      {statusLabel && (
+        <Typography variant="caption" component="span" fontWeight={600} sx={{ display: "block" }}>
+          {statusLabel}
+        </Typography>
+      )}
     </ToggleButton>
   );
 }
@@ -965,11 +1109,12 @@ function UnlockPanel({
     : null;
   const included = [
     {
-      name: "Annual summary in the app",
-      description: "Totals, months, accounts, symbols and asset types, per currency.",
+      name: "Summary in the app, filtered by account and symbol",
+      description:
+        "Totals, margin interest for the year, position round-ups, and breakdowns by month, account, symbol and asset type, per currency.",
     },
-    ...TAX_YEAR_EXPORTS.map((report) => ({
-      name: `${report.name} CSV`,
+    ...TAX_REPORT_EXPORTS.map((report) => ({
+      name: report.format === "PDF" ? report.name : `${report.name} CSV`,
       description: report.description,
     })),
   ];
@@ -1099,20 +1244,68 @@ function UnlockPanel({
   );
 }
 
+function PurchaseHistory({ passes }: { passes: PurchaseHistoryPass[] }) {
+  return (
+    <Paper
+      variant="outlined"
+      component="section"
+      aria-labelledby="purchase-history-heading"
+      sx={{ p: { xs: 2, sm: 3 } }}
+    >
+      <Typography id="purchase-history-heading" variant="h6" component="h2">
+        Purchase history
+      </Typography>
+      <TableContainer sx={{ mt: 1 }}>
+        <Table size="small" aria-label="Purchase history" sx={COMPACT_TABLE_SX}>
+          <TableHead>
+            <TableRow>
+              <TableCell>Tax year</TableCell>
+              <TableCell>Status</TableCell>
+              <TableCell align="right">Amount</TableCell>
+              <TableCell>Paid</TableCell>
+            </TableRow>
+          </TableHead>
+          <TableBody>
+            {passes.map((pass) => (
+              <TableRow key={pass.id}>
+                <TableCell>{pass.taxYear}</TableCell>
+                <TableCell>
+                  <Chip
+                    label={PASS_STATUS_LABELS[pass.status]}
+                    color={PASS_STATUS_COLORS[pass.status]}
+                    size="small"
+                    variant="outlined"
+                  />
+                </TableCell>
+                <TableCell align="right" sx={{ whiteSpace: "nowrap" }}>
+                  {pass.amountTotal !== null && pass.currency
+                    ? formatMinorUnits(pass.amountTotal, pass.currency)
+                    : "—"}
+                </TableCell>
+                <TableCell sx={{ whiteSpace: "nowrap" }}>
+                  {pass.paidAt ? formatInstantDate(pass.paidAt) : "—"}
+                </TableCell>
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+      </TableContainer>
+    </Paper>
+  );
+}
+
 function MultiSelectField<T extends string>({
   label,
   emptyLabel,
   options,
   value,
   onChange,
-  disabled = false,
 }: {
   label: string;
   emptyLabel: string;
   options: SelectOption<T>[];
   value: T[];
   onChange: (value: T[]) => void;
-  disabled?: boolean;
 }) {
   const labelsByValue = new Map(options.map((option) => [option.value, option.label]));
   return (
@@ -1122,7 +1315,6 @@ function MultiSelectField<T extends string>({
       size="small"
       label={label}
       value={value}
-      disabled={disabled}
       onChange={(event) => {
         const nextValue = event.target.value as unknown as T[] | string;
         onChange(typeof nextValue === "string" ? (nextValue.split(",") as T[]) : nextValue);
@@ -1152,37 +1344,41 @@ function MultiSelectField<T extends string>({
 }
 
 function ReportFiltersPanel({
-  accounts,
+  accountOptions,
   accountsError,
-  accountIds,
-  onAccountIdsChange,
-  includeUnassigned,
-  onIncludeUnassignedChange,
-  symbolsInput,
-  onSymbolsInputChange,
+  accountSelection,
+  onAccountSelectionChange,
+  symbolOptions,
+  symbols,
+  onSymbolsChange,
   assetTypes,
   onAssetTypesChange,
   currencies,
   onCurrenciesChange,
   directions,
   onDirectionsChange,
+  hasFilters,
+  onClearFilters,
 }: {
-  accounts: TradingAccount[];
+  accountOptions: SelectOption<string>[];
   accountsError: string | null;
-  accountIds: string[];
-  onAccountIdsChange: (value: string[]) => void;
-  includeUnassigned: boolean;
-  onIncludeUnassignedChange: (value: boolean) => void;
-  symbolsInput: string;
-  onSymbolsInputChange: (value: string) => void;
+  accountSelection: string[];
+  onAccountSelectionChange: (value: string[]) => void;
+  symbolOptions: string[];
+  symbols: string[];
+  onSymbolsChange: (value: string[]) => void;
   assetTypes: AssetType[];
   onAssetTypesChange: (value: AssetType[]) => void;
   currencies: Currency[];
   onCurrenciesChange: (value: Currency[]) => void;
   directions: TradeDirection[];
   onDirectionsChange: (value: TradeDirection[]) => void;
+  hasFilters: boolean;
+  onClearFilters: () => void;
 }) {
-  const accountOptions = accounts.map((account) => ({ value: account.id, label: account.name }));
+  const selectedAccountOptions = accountSelection
+    .map((value) => accountOptions.find((option) => option.value === value))
+    .filter((option): option is SelectOption<string> => option !== undefined);
   return (
     <Paper
       variant="outlined"
@@ -1191,42 +1387,83 @@ function ReportFiltersPanel({
       sx={{ p: { xs: 2, sm: 3 } }}
     >
       <Stack spacing={2}>
-        <Box>
-          <Typography id="report-filters-heading" variant="h6" component="h2">
-            Filters
-          </Typography>
-          <Typography variant="body2" color="text.secondary">
-            Filters apply to the summary and to every export.
-          </Typography>
+        <Stack direction="row" spacing={2} alignItems="flex-start">
+          <Box sx={{ flex: 1 }}>
+            <Typography id="report-filters-heading" variant="h6" component="h2">
+              Filters
+            </Typography>
+            <Typography variant="body2" color="text.secondary">
+              Filters apply to the summary and to every export. Leave a filter empty to include
+              everything.
+            </Typography>
+          </Box>
+          <Button size="small" onClick={onClearFilters} disabled={!hasFilters}>
+            Clear filters
+          </Button>
+        </Stack>
+        <Box
+          sx={{
+            display: "grid",
+            gridTemplateColumns: { xs: "minmax(0, 1fr)", md: "repeat(2, minmax(0, 1fr))" },
+            gap: 2,
+          }}
+        >
+          <Autocomplete
+            multiple
+            disableCloseOnSelect
+            size="small"
+            options={accountOptions}
+            value={selectedAccountOptions}
+            onChange={(_, selected) => onAccountSelectionChange(selected.map((option) => option.value))}
+            getOptionLabel={(option) => option.label}
+            isOptionEqualToValue={(option, value) => option.value === value.value}
+            renderOption={(props, option, { selected }) => {
+              const { key, ...optionProps } = props as typeof props & { key: Key };
+              return (
+                <li key={key} {...optionProps}>
+                  <Checkbox checked={selected} size="small" sx={{ mr: 1 }} />
+                  {option.label}
+                </li>
+              );
+            }}
+            renderInput={(params) => (
+              <TextField
+                {...params}
+                label="Accounts"
+                placeholder={selectedAccountOptions.length === 0 ? "All accounts" : ""}
+                slotProps={{ inputLabel: { ...params.InputLabelProps, shrink: true } }}
+              />
+            )}
+          />
+          <Autocomplete
+            multiple
+            freeSolo
+            disableCloseOnSelect
+            size="small"
+            options={symbolOptions}
+            value={symbols}
+            onChange={(_, selected) => onSymbolsChange(selected)}
+            renderInput={(params) => (
+              <TextField
+                {...params}
+                label="Symbols"
+                placeholder={symbols.length === 0 ? "All symbols" : ""}
+                helperText="Pick from the selected year, or type a symbol and press Enter."
+                slotProps={{ inputLabel: { ...params.InputLabelProps, shrink: true } }}
+              />
+            )}
+          />
         </Box>
         <Box
           sx={{
             display: "grid",
             gridTemplateColumns: {
               xs: "minmax(0, 1fr)",
-              sm: "repeat(2, minmax(0, 1fr))",
-              md: "repeat(3, minmax(0, 1fr))",
+              sm: "repeat(3, minmax(0, 1fr))",
             },
             gap: 2,
           }}
         >
-          <MultiSelectField
-            label="Accounts"
-            emptyLabel={accounts.length === 0 ? "No accounts" : "All accounts"}
-            options={accountOptions}
-            value={accountIds}
-            onChange={onAccountIdsChange}
-            disabled={accounts.length === 0}
-          />
-          <TextField
-            fullWidth
-            size="small"
-            label="Symbols"
-            placeholder="AAPL, MSFT"
-            value={symbolsInput}
-            onChange={(event) => onSymbolsInputChange(event.target.value)}
-            slotProps={{ inputLabel: { shrink: true } }}
-          />
           <MultiSelectField
             label="Asset type"
             emptyLabel="All asset types"
@@ -1249,15 +1486,6 @@ function ReportFiltersPanel({
             onChange={onDirectionsChange}
           />
         </Box>
-        <FormControlLabel
-          control={
-            <Checkbox
-              checked={includeUnassigned}
-              onChange={(event) => onIncludeUnassignedChange(event.target.checked)}
-            />
-          }
-          label="Include unassigned trades"
-        />
         {accountsError && <Alert severity="warning">{accountsError}</Alert>}
       </Stack>
     </Paper>
@@ -1298,24 +1526,62 @@ function Kpi({
   );
 }
 
+function MarginInterestAccruedPanel({
+  yearSelection,
+  rows,
+}: {
+  yearSelection: YearSelection;
+  rows: MarginInterestAccrued[];
+}) {
+  const period = yearSelection === ALL_YEARS ? "across all years" : `in ${yearSelection}`;
+  return (
+    <Paper
+      variant="outlined"
+      component="section"
+      aria-label="Margin interest accrued"
+      sx={{ p: 2 }}
+    >
+      <Typography variant="subtitle1" component="h3" fontWeight={700}>
+        Margin interest accrued {period}
+      </Typography>
+      <Typography variant="caption" color="text.secondary">
+        {yearSelection === ALL_YEARS
+          ? "Estimated from each trade's margin rate over its whole holding."
+          : `Estimated from each trade's margin rate for the days held in ${yearSelection}, including positions closed in another year.`}
+      </Typography>
+      <Stack direction="row" spacing={4} useFlexGap sx={{ mt: 1, flexWrap: "wrap" }}>
+        {rows.map((row) => (
+          <Kpi
+            key={row.currency}
+            label={row.currency}
+            value={formatMoney(row.marginInterest, row.currency)}
+            detail={`${row.tradeCount.toLocaleString()} margin ${row.tradeCount === 1 ? "trade" : "trades"}`}
+          />
+        ))}
+      </Stack>
+    </Paper>
+  );
+}
+
 function SummaryOverview({
-  taxYear,
+  yearSelection,
   summary,
   loading,
   error,
   onRetry,
 }: {
-  taxYear: number;
-  summary: AnnualSummary | null;
+  yearSelection: YearSelection;
+  summary: TaxReportSummary | null;
   loading: boolean;
   error: string | null;
   onRetry: () => void;
 }) {
   const repurchaseFlagCount = summary?.repurchaseFlagCount ?? 0;
+  const heading = yearSelection === ALL_YEARS ? "All years summary" : `${yearSelection} summary`;
   return (
     <Box component="section" aria-labelledby="summary-heading">
       <Typography id="summary-heading" variant="h5" component="h2" fontWeight={700}>
-        {taxYear} summary
+        {heading}
       </Typography>
       {summary && summary.tradeCount > 0 && (
         <Typography variant="body2" color="text.secondary">
@@ -1341,10 +1607,10 @@ function SummaryOverview({
       )}
       {summary && summary.tradeCount === 0 && (
         <Alert severity="info" sx={{ mt: 1.5 }}>
-          No closed trades in {taxYear} match these filters.
+          No closed trades in {formatYearSelection(yearSelection)} match these filters.
         </Alert>
       )}
-      {summary && summary.tradeCount > 0 && (
+      {summary && (summary.tradeCount > 0 || summary.marginInterestAccrued.length > 0) && (
         <Stack spacing={2} sx={{ mt: 2 }}>
           {summary.totals.map((row) => (
             <Paper
@@ -1381,10 +1647,17 @@ function SummaryOverview({
                 <Kpi
                   label="Fees + margin interest"
                   value={formatMoney(row.fees + row.marginInterest, row.currency)}
+                  detail="Deducted in realized P/L"
                 />
               </Box>
             </Paper>
           ))}
+          {summary.marginInterestAccrued.length > 0 && (
+            <MarginInterestAccruedPanel
+              yearSelection={yearSelection}
+              rows={summary.marginInterestAccrued}
+            />
+          )}
           {repurchaseFlagCount > 0 && (
             <Alert severity="warning" variant="outlined" role="note">
               {repurchaseFlagCount === 1
@@ -1401,7 +1674,7 @@ function SummaryOverview({
 }
 
 function ExportsPanel({
-  taxYear,
+  selectionDescription,
   downloadingReportTypes,
   includeNotes,
   onIncludeNotesChange,
@@ -1409,11 +1682,11 @@ function ExportsPanel({
   error,
   onDismissError,
 }: {
-  taxYear: number;
-  downloadingReportTypes: TaxYearReportType[];
+  selectionDescription: string;
+  downloadingReportTypes: TaxReportExportType[];
   includeNotes: boolean;
   onIncludeNotesChange: (value: boolean) => void;
-  onDownload: (reportType: TaxYearReportType) => void;
+  onDownload: (reportType: TaxReportExportType) => void;
   error: string | null;
   onDismissError: () => void;
 }) {
@@ -1428,10 +1701,10 @@ function ExportsPanel({
         Exports
       </Typography>
       <Typography variant="body2" color="text.secondary">
-        CSV files for {taxYear}, using the filters above.
+        Files for: <strong>{selectionDescription}</strong>
       </Typography>
       <Stack divider={<Divider flexItem />} sx={{ mt: 1 }}>
-        {TAX_YEAR_EXPORTS.map((report) => {
+        {TAX_REPORT_EXPORTS.map((report) => {
           const downloading = downloadingReportTypes.includes(report.reportType);
           return (
             <Stack
@@ -1463,7 +1736,7 @@ function ExportsPanel({
               <Button
                 variant="outlined"
                 size="small"
-                aria-label={`Download CSV: ${report.name}`}
+                aria-label={`Download ${report.format}: ${report.name}`}
                 startIcon={
                   downloading ? <CircularProgress size={16} color="inherit" /> : <DownloadIcon />
                 }
@@ -1472,7 +1745,7 @@ function ExportsPanel({
                 onClick={() => onDownload(report.reportType)}
                 sx={{ whiteSpace: "nowrap", flexShrink: 0 }}
               >
-                Download CSV
+                Download {report.format}
               </Button>
             </Stack>
           );
@@ -1486,6 +1759,92 @@ function ExportsPanel({
       <Alert severity="info" variant="outlined" role="note" sx={{ mt: 2 }}>
         {EXPORT_DISCLOSURE}
       </Alert>
+    </Paper>
+  );
+}
+
+function PositionsTable({ positions }: { positions: PositionSummaryRow[] }) {
+  const secondaryColumn = { display: { xs: "none", md: "table-cell" } };
+  return (
+    <Paper
+      variant="outlined"
+      component="section"
+      aria-labelledby="positions-heading"
+      sx={{ p: { xs: 2, sm: 3 }, minWidth: 0 }}
+    >
+      <Typography id="positions-heading" variant="h6" component="h2">
+        Positions
+      </Typography>
+      <Typography variant="body2" color="text.secondary">
+        Round-up per symbol, stock or option type, and side. Shorts sell at entry and buy back at exit,
+        so total sold on short options is the premium collected. Average prices are per share (the
+        quoted option price); P/L per unit is per share or per contract.
+      </Typography>
+      <TableContainer sx={{ mt: 1 }}>
+        <Table size="small" aria-label="Positions" sx={COMPACT_TABLE_SX}>
+          <TableHead>
+            <TableRow>
+              <TableCell>Position</TableCell>
+              <TableCell align="right">Trades</TableCell>
+              <TableCell align="right" sx={secondaryColumn}>
+                Quantity
+              </TableCell>
+              <TableCell align="right">Avg buy</TableCell>
+              <TableCell align="right">Avg sell</TableCell>
+              <TableCell align="right" sx={secondaryColumn}>
+                Total bought
+              </TableCell>
+              <TableCell align="right" sx={secondaryColumn}>
+                Total sold
+              </TableCell>
+              <TableCell align="right">Net realized P/L</TableCell>
+              <TableCell align="right" sx={secondaryColumn}>
+                Avg P/L per trade
+              </TableCell>
+              <TableCell align="right" sx={secondaryColumn}>
+                Avg P/L per unit
+              </TableCell>
+              <TableCell align="right" sx={secondaryColumn}>
+                Avg days held
+              </TableCell>
+            </TableRow>
+          </TableHead>
+          <TableBody>
+            {positions.map((row) => (
+              <TableRow key={`${row.symbol}:${row.instrument}:${row.direction}:${row.currency}`}>
+                <TableCell sx={{ whiteSpace: "nowrap" }}>
+                  <strong>{row.symbol}</strong> {INSTRUMENT_LABELS[row.instrument]}{" "}
+                  {DIRECTION_LABELS[row.direction]} · {row.currency}
+                </TableCell>
+                <TableCell align="right">{row.tradeCount.toLocaleString()}</TableCell>
+                <TableCell align="right" sx={secondaryColumn}>
+                  {row.quantity.toLocaleString()}
+                </TableCell>
+                <TableCell align="right">{formatPrice(row.averageBuyPrice)}</TableCell>
+                <TableCell align="right">{formatPrice(row.averageSellPrice)}</TableCell>
+                <TableCell align="right" sx={secondaryColumn}>
+                  {formatMoney(row.totalBought, row.currency)}
+                </TableCell>
+                <TableCell align="right" sx={secondaryColumn}>
+                  {formatMoney(row.totalSold, row.currency)}
+                </TableCell>
+                <TableCell align="right" sx={{ color: pnlColor(row.netRealizedPnl), whiteSpace: "nowrap" }}>
+                  {formatMoney(row.netRealizedPnl, row.currency)}
+                </TableCell>
+                <TableCell align="right" sx={secondaryColumn}>
+                  {formatMoney(row.averageNetPnlPerTrade, row.currency)}
+                </TableCell>
+                <TableCell align="right" sx={secondaryColumn}>
+                  {formatMoney(row.averageNetPnlPerUnit, row.currency)}
+                </TableCell>
+                <TableCell align="right" sx={secondaryColumn}>
+                  {row.averageDaysHeld.toLocaleString(undefined, { maximumFractionDigits: 1 })}
+                </TableCell>
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+      </TableContainer>
     </Paper>
   );
 }
@@ -1552,11 +1911,12 @@ function SummaryTable({
   );
 }
 
-function SummaryBreakdowns({ summary }: { summary: AnnualSummary }) {
+function SummaryBreakdowns({ summary }: { summary: TaxReportSummary }) {
+  const allYears = summary.taxYear === null;
   return (
     <Box
       component="section"
-      aria-label={`${summary.taxYear} breakdowns`}
+      aria-label={allYears ? "All years breakdowns" : `${summary.taxYear} breakdowns`}
       sx={{
         display: "grid",
         gridTemplateColumns: { xs: "minmax(0, 1fr)", md: "repeat(2, minmax(0, 1fr))" },
@@ -1564,12 +1924,16 @@ function SummaryBreakdowns({ summary }: { summary: AnnualSummary }) {
         alignItems: "start",
       }}
     >
-      <SummaryTable
-        title="By month"
-        labelHeader="Month"
-        rows={summary.months}
-        renderLabel={formatMonthLabel}
-      />
+      {allYears ? (
+        <SummaryTable title="By year" labelHeader="Year" rows={summary.years} />
+      ) : (
+        <SummaryTable
+          title="By month"
+          labelHeader="Month"
+          rows={summary.months}
+          renderLabel={formatMonthLabel}
+        />
+      )}
       <SummaryTable
         title="By account"
         labelHeader="Account"
@@ -1590,55 +1954,5 @@ function SummaryBreakdowns({ summary }: { summary: AnnualSummary }) {
       <SummaryTable title="By asset type" labelHeader="Asset type" rows={summary.assetTypes} />
       <SummaryTable title="Taxable vs tax-free" labelHeader="Accounts" rows={summary.taxTreatment} />
     </Box>
-  );
-}
-
-function PurchaseHistory({ passes }: { passes: PurchaseHistoryPass[] }) {
-  return (
-    <Paper
-      variant="outlined"
-      component="section"
-      aria-labelledby="purchase-history-heading"
-      sx={{ p: { xs: 2, sm: 3 } }}
-    >
-      <Typography id="purchase-history-heading" variant="h6" component="h2">
-        Purchase history
-      </Typography>
-      <TableContainer sx={{ mt: 1 }}>
-        <Table size="small" aria-label="Purchase history" sx={COMPACT_TABLE_SX}>
-          <TableHead>
-            <TableRow>
-              <TableCell>Tax year</TableCell>
-              <TableCell>Status</TableCell>
-              <TableCell align="right">Amount</TableCell>
-              <TableCell>Paid</TableCell>
-            </TableRow>
-          </TableHead>
-          <TableBody>
-            {passes.map((pass) => (
-              <TableRow key={pass.id}>
-                <TableCell>{pass.taxYear}</TableCell>
-                <TableCell>
-                  <Chip
-                    label={PASS_STATUS_LABELS[pass.status]}
-                    color={PASS_STATUS_COLORS[pass.status]}
-                    size="small"
-                    variant="outlined"
-                  />
-                </TableCell>
-                <TableCell align="right" sx={{ whiteSpace: "nowrap" }}>
-                  {pass.amountTotal !== null && pass.currency
-                    ? formatMinorUnits(pass.amountTotal, pass.currency)
-                    : "—"}
-                </TableCell>
-                <TableCell sx={{ whiteSpace: "nowrap" }}>
-                  {pass.paidAt ? formatInstantDate(pass.paidAt) : "—"}
-                </TableCell>
-              </TableRow>
-            ))}
-          </TableBody>
-        </Table>
-      </TableContainer>
-    </Paper>
   );
 }
