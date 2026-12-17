@@ -717,6 +717,46 @@ describe("Reports route", () => {
       .toBeInTheDocument();
   });
 
+  it("keeps an over-long ticker visible as an error instead of widening the report to all symbols", async () => {
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    const user = userEvent.setup();
+
+    renderReports();
+    await screen.findByRole("region", { name: "USD totals" });
+    const callsBefore = mockFetchTaxReportSummary.mock.calls.length;
+    await user.click(screen.getByRole("combobox", { name: "Symbols" }));
+    await user.keyboard("abcdefghijklm{Enter}{Escape}");
+
+    const message = "Tickers are at most 12 characters: ABCDEFGHIJKLM";
+    expect(await screen.findAllByText(message)).not.toHaveLength(0);
+    expect(screen.getByRole("combobox", { name: "Symbols" })).toHaveAttribute("aria-invalid", "true");
+    expect(mockFetchTaxReportSummary).toHaveBeenCalledTimes(callsBefore);
+    await user.click(screen.getByRole("button", { name: "Download CSV: Transactions" }));
+    expect(mockDownloadTaxReportExport).not.toHaveBeenCalled();
+  });
+
+  it("drops a download that finishes after the page was left", async () => {
+    const savedFiles: string[] = [];
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (this: HTMLAnchorElement) {
+      savedFiles.push(this.download);
+    });
+    let resolveDownload: (download: BlobDownload) => void = () => {};
+    mockDownloadTaxReportExport.mockImplementation(
+      () => new Promise<BlobDownload>((resolve) => (resolveDownload = resolve))
+    );
+    const user = userEvent.setup();
+
+    const router = renderReports();
+    await user.click(await screen.findByRole("button", { name: "Download CSV: Transactions" }));
+    await act(() => router.navigate("/admin"));
+    await act(async () =>
+      resolveDownload({ blob: new Blob(["x"], { type: "text/csv" }), filename: "tradelog-2025-transactions.csv" })
+    );
+
+    expect(screen.getByText("Admin page")).toBeInTheDocument();
+    expect(savedFiles).toEqual([]);
+  });
+
   it("signs out with a session-expired prompt on 401", async () => {
     authState.logout = vi.fn(() => {
       authState.user = null;
