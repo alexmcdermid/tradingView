@@ -1252,7 +1252,9 @@ function UnlockPanel({
           )}
           {overview.checkoutEnabled && !item.purchasable && item.passStatus !== "PROCESSING" && (
             <Typography variant="body2" color="text.secondary">
-              This tax year can&apos;t be unlocked.
+              {item.taxYear > overview.currentTaxYear
+                ? `The ${item.taxYear} tax year hasn't started yet. You can unlock it from January 1, ${item.taxYear}.`
+                : "This tax year can't be unlocked."}
             </Typography>
           )}
           {confirming && (

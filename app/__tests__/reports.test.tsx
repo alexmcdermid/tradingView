@@ -1036,6 +1036,22 @@ describe("Reports route", () => {
     it("disables the unlock button for a year that is not purchasable", async () => {
       mockFetchTaxYearOverview.mockResolvedValue(
         buildOverview({
+          years: [yearItem(2026), yearItem(1999, { closedTradeCount: 1, purchasable: false })],
+        })
+      );
+
+      renderReports("/reports?year=1999");
+
+      expect(await screen.findByRole("button", { name: "Unlock 1999" })).toBeDisabled();
+      expect(screen.getByText("This tax year can't be unlocked.")).toBeInTheDocument();
+      expect(screen.queryByText("Checkout is not available yet.")).not.toBeInTheDocument();
+    });
+
+    it("says when a year that hasn't started can be unlocked", async () => {
+      // A trade logged with a future close date lists its year before the year starts.
+      mockFetchTaxYearOverview.mockResolvedValue(
+        buildOverview({
+          currentTaxYear: 2026,
           years: [yearItem(2027, { closedTradeCount: 1, purchasable: false }), yearItem(2026)],
         })
       );
@@ -1043,8 +1059,10 @@ describe("Reports route", () => {
       renderReports("/reports?year=2027");
 
       expect(await screen.findByRole("button", { name: "Unlock 2027" })).toBeDisabled();
-      expect(screen.getByText("This tax year can't be unlocked.")).toBeInTheDocument();
-      expect(screen.queryByText("Checkout is not available yet.")).not.toBeInTheDocument();
+      expect(
+        screen.getByText("The 2027 tax year hasn't started yet. You can unlock it from January 1, 2027.")
+      ).toBeInTheDocument();
+      expect(screen.queryByText("This tax year can't be unlocked.")).not.toBeInTheDocument();
     });
 
     it("explains a payment that is still processing", async () => {
