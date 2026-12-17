@@ -98,46 +98,33 @@ const TAX_REPORT_EXPORTS: {
   reportType: TaxReportExportType;
   name: string;
   description: string;
-  format: "PDF" | "CSV";
+  format: "PDF" | "Excel" | "CSV";
 }[] = [
   {
     reportType: "PDF_REPORT",
     name: "PDF report",
     description:
-      "The summary as a printable report: totals, margin interest, position round-ups, and breakdowns by period and account.",
+      "The summary as a printable report, with the CRA view by tax year in CAD: gains, superficial losses, option premiums and margin interest.",
     format: "PDF",
+  },
+  {
+    reportType: "WORKBOOK",
+    name: "Excel workbook",
+    description:
+      "Every computed figure: CRA gains in CAD, pooled cost ledger, superficial losses, option premiums, margin interest, the tracker's lot view side by side, positions and the repurchase review.",
+    format: "Excel",
+  },
+  {
+    reportType: "TRANSACTIONS",
+    name: "Transactions",
+    description:
+      "Raw: both sides of every trade (buys, sells, expiries and assignments) with trade and account IDs.",
+    format: "CSV",
   },
   {
     reportType: "TRADE_LEDGER",
     name: "Trade ledger",
-    description: "Every closed trade as recorded, with fees, margin interest and recorded realized P/L.",
-    format: "CSV",
-  },
-  {
-    reportType: "DISPOSITIONS",
-    name: "Dispositions",
-    description: "Proceeds and cost for each closed trade in taxable accounts, for your accountant.",
-    format: "CSV",
-  },
-  {
-    reportType: "ANNUAL_SUMMARY",
-    name: "Annual summary",
-    description:
-      "Totals by year, month, account, symbol, asset type and tax treatment, plus margin interest accrued, in one file.",
-    format: "CSV",
-  },
-  {
-    reportType: "POSITION_SUMMARY",
-    name: "Position summary",
-    description:
-      "One row per symbol, stock or option type, and side: average buy and sell prices, totals bought and sold, and average P/L.",
-    format: "CSV",
-  },
-  {
-    reportType: "REPURCHASE_REVIEW",
-    name: "Repurchase review",
-    description:
-      "A review list of losses with a same-symbol position opened within 30 days. No adjustments are applied.",
+    description: "Raw: every closed trade as recorded, with fees, margin interest and recorded realized P/L.",
     format: "CSV",
   },
 ];
@@ -1077,8 +1064,8 @@ function SummaryOverview({
               {repurchaseFlagCount === 1
                 ? "1 loss has"
                 : `${repurchaseFlagCount.toLocaleString()} losses have`}{" "}
-              a same-symbol position opened within 30 days. Check them in the Repurchase review
-              export below. No adjustments are applied.
+              a same-symbol position opened within 30 days. Check them in the Excel workbook's
+              Superficial losses and Repurchase review sheets.
             </Alert>
           )}
         </Stack>
@@ -1116,6 +1103,10 @@ function ExportsPanel({
       </Typography>
       <Typography variant="body2" color="text.secondary">
         Files for: <strong>{selectionDescription}</strong>
+      </Typography>
+      <Typography variant="body2" color="text.secondary">
+        CSVs are the raw records. The workbook and PDF add the CRA view in CAD, which pools cost across
+        all your taxable accounts, so account and asset filters don&apos;t narrow it.
       </Typography>
       <Stack divider={<Divider flexItem />} sx={{ mt: 1 }}>
         {TAX_REPORT_EXPORTS.map((report) => {

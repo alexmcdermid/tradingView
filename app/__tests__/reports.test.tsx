@@ -338,10 +338,10 @@ describe("Reports route", () => {
     expect(screen.queryByRole("table", { name: "By month" })).not.toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "Margin interest accrued across all years" })).toBeInTheDocument();
 
-    await user.click(screen.getByRole("button", { name: "Download CSV: Annual summary" }));
+    await user.click(screen.getByRole("button", { name: "Download Excel: Excel workbook" }));
     await waitFor(() =>
       expect(mockDownloadTaxReportExport).toHaveBeenLastCalledWith({
-        reportType: "ANNUAL_SUMMARY",
+        reportType: "WORKBOOK",
         filters: { taxYear: null, ...NO_FILTERS },
         includeNotes: false,
       })
@@ -413,7 +413,7 @@ describe("Reports route", () => {
     expect(screen.queryByRole("table", { name: "Positions" })).not.toBeInTheDocument();
   });
 
-  it("downloads the PDF report and the position summary with the current filters", async () => {
+  it("downloads the PDF report and the Excel workbook with the current filters", async () => {
     vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
     const user = userEvent.setup();
 
@@ -432,10 +432,10 @@ describe("Reports route", () => {
         includeNotes: false,
       })
     );
-    await user.click(screen.getByRole("button", { name: "Download CSV: Position summary" }));
+    await user.click(screen.getByRole("button", { name: "Download Excel: Excel workbook" }));
     await waitFor(() =>
       expect(mockDownloadTaxReportExport).toHaveBeenLastCalledWith({
-        reportType: "POSITION_SUMMARY",
+        reportType: "WORKBOOK",
         filters,
         includeNotes: false,
       })
@@ -481,10 +481,10 @@ describe("Reports route", () => {
         includeNotes: true,
       })
     );
-    await user.click(screen.getByRole("button", { name: "Download CSV: Dispositions" }));
+    await user.click(screen.getByRole("button", { name: "Download CSV: Transactions" }));
     await waitFor(() =>
       expect(mockDownloadTaxReportExport).toHaveBeenLastCalledWith({
-        reportType: "DISPOSITIONS",
+        reportType: "TRANSACTIONS",
         filters: expectedFilters,
         includeNotes: false,
       })
@@ -600,7 +600,7 @@ describe("Reports route", () => {
     const user = userEvent.setup();
 
     renderReports();
-    await user.click(await screen.findByRole("button", { name: "Download CSV: Dispositions" }));
+    await user.click(await screen.findByRole("button", { name: "Download CSV: Transactions" }));
 
     const exportsPanel = screen.getByRole("region", { name: "Exports" });
     expect(await within(exportsPanel).findByText("Account access denied")).toBeInTheDocument();
