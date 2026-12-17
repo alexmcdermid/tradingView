@@ -66,7 +66,7 @@ import { useAuth } from "../auth/AuthProvider";
 import type { Route } from "./+types/reports";
 
 export const EXPORT_DISCLOSURE =
-  "Exports summarize trades recorded in tradelog. They are not official tax slips, tax filings, or tax advice. Amounts are in each trade's recorded currency, with no exchange-rate conversion.";
+  "Exports summarize trades recorded in tradelog. They are not official tax slips, tax filings, or tax advice. The tracker's figures are in each trade's recorded currency; the CRA view is in Canadian dollars at Bank of Canada daily rates.";
 
 export const ALL_YEARS = "all";
 export const UNASSIGNED_ACCOUNT = "__UNASSIGNED__";
@@ -247,13 +247,21 @@ function parseYearSelection(value: string | null): YearSelection | null {
   return value && /^\d{4}$/.test(value) ? Number(value) : null;
 }
 
+// Too-long tickers stay in the field, marked invalid, instead of vanishing and widening the report.
+function invalidSymbolsMessage(symbols: string[]) {
+  const tooLong = symbols.filter((symbol) => symbol.length > MAX_SYMBOL_LENGTH);
+  return tooLong.length > 0
+    ? `Tickers are at most ${MAX_SYMBOL_LENGTH} characters: ${tooLong.join(", ")}`
+    : null;
+}
+
 function normalizeSymbols(symbols: string[]) {
   return Array.from(
     new Set(
       symbols
         .flatMap((symbol) => symbol.split(/[\s,]+/))
         .map((symbol) => symbol.trim().toUpperCase())
-        .filter((symbol) => symbol.length > 0 && symbol.length <= MAX_SYMBOL_LENGTH)
+        .filter((symbol) => symbol.length > 0)
     )
   );
 }
@@ -464,6 +472,7 @@ export default function Reports() {
   };
   // A value key, so a re-render with equal filters doesn't refetch.
   const reportFiltersKey = JSON.stringify(reportFilters);
+  const symbolsError = invalidSymbolsMessage(symbols);
 
   const accountOptions = useMemo<SelectOption<string>[]>(
     () => [
@@ -543,6 +552,15 @@ export default function Reports() {
   useEffect(() => {
     sessionGenerationRef.current += 1;
   }, [isSignedIn]);
+
+  // Leaving the page drops its late replies too: no saved file and no sign-out from an old request.
+  useEffect(
+    () => () => {
+      sessionGenerationRef.current += 1;
+      overviewRequestIdRef.current += 1;
+    },
+    []
+  );
 
   useEffect(() => {
     if (!isSignedIn) {
@@ -723,6 +741,11 @@ export default function Reports() {
       setSummary(null);
       return;
     }
+    if (symbolsError) {
+      setSummary(null);
+      setSummaryError(symbolsError);
+      return;
+    }
     let active = true;
     const filtersKey = reportFiltersKey;
     const filters = JSON.parse(filtersKey) as TaxReportFilters;
@@ -757,6 +780,7 @@ export default function Reports() {
     resolveReportError,
     selectionUnlocked,
     summaryReloadCount,
+    symbolsError,
     yearSelection,
   ]);
 
@@ -810,6 +834,10 @@ export default function Reports() {
 
   const handleDownload = async (reportType: TaxReportExportType) => {
     if (yearSelection === null || downloadsInFlightRef.current.has(reportType)) {
+      return;
+    }
+    if (symbolsError) {
+      setDownloadError(symbolsError);
       return;
     }
     const sessionGeneration = sessionGenerationRef.current;
@@ -972,6 +1000,7 @@ export default function Reports() {
                     symbolOptions={symbolOptions}
                     symbols={symbols}
                     onSymbolsChange={(nextSymbols) => setSymbols(normalizeSymbols(nextSymbols))}
+                    symbolsError={symbolsError}
                     assetTypes={assetTypes}
                     onAssetTypesChange={setAssetTypes}
                     currencies={currencies}
@@ -1366,6 +1395,7 @@ function ReportFiltersPanel({
   symbolOptions,
   symbols,
   onSymbolsChange,
+  symbolsError,
   assetTypes,
   onAssetTypesChange,
   currencies,
@@ -1382,6 +1412,7 @@ function ReportFiltersPanel({
   symbolOptions: string[];
   symbols: string[];
   onSymbolsChange: (value: string[]) => void;
+  symbolsError: string | null;
   assetTypes: AssetType[];
   onAssetTypesChange: (value: AssetType[]) => void;
   currencies: Currency[];
@@ -1463,7 +1494,8 @@ function ReportFiltersPanel({
                 {...params}
                 label="Symbols"
                 placeholder={symbols.length === 0 ? "All symbols" : ""}
-                helperText="Pick from the selected year, or type a symbol and press Enter."
+                error={symbolsError !== null}
+                helperText={symbolsError ?? "Pick from the selected year, or type a symbol and press Enter."}
                 slotProps={{ inputLabel: { ...params.InputLabelProps, shrink: true } }}
               />
             )}
@@ -1968,7 +2000,7 @@ function SummaryBreakdowns({ summary }: { summary: TaxReportSummary }) {
         title="Top symbols"
         labelHeader="Symbol"
         rows={summary.symbols.slice(0, TOP_SYMBOL_ROW_COUNT)}
-        caption={`Top ${TOP_SYMBOL_ROW_COUNT} by net realized P/L. The annual summary export lists every symbol.`}
+        caption={`Top ${TOP_SYMBOL_ROW_COUNT} by net realized P/L. The Excel workbook lists every symbol.`}
       />
       <SummaryTable title="By asset type" labelHeader="Asset type" rows={summary.assetTypes} />
       <SummaryTable title="Taxable vs tax-free" labelHeader="Accounts" rows={summary.taxTreatment} />
