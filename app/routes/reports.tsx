@@ -184,10 +184,21 @@ function resolveYearSelection(
     return requestedYear;
   }
   // The current year is still in progress, so tax work most likely wants the newest finished one.
-  const newestFinishedYearWithTrades = overview.years.find(
-    (item) => item.taxYear < overview.currentTaxYear && item.closedTradeCount > 0
-  )?.taxYear;
-  return newestFinishedYearWithTrades ?? overview.currentTaxYear;
+  return (
+    newestTaxYear(
+      overview.years.filter(
+        (item) => item.taxYear < overview.currentTaxYear && item.closedTradeCount > 0
+      )
+    ) ?? overview.currentTaxYear
+  );
+}
+
+// By value, so the default doesn't depend on the order the API lists years in.
+function newestTaxYear(items: { taxYear: number }[]) {
+  return items.reduce<number | null>(
+    (newest, item) => (newest === null || item.taxYear > newest ? item.taxYear : newest),
+    null
+  );
 }
 
 function isUnauthorized(error: unknown) {
@@ -295,13 +306,17 @@ export default function Reports() {
   const [accountsError, setAccountsError] = useState<string | null>(null);
   const [selectedYear, setSelectedYear] = useState<YearSelection | null>(null);
   const [sessionExpired, setSessionExpired] = useState(false);
-  const [summary, setSummary] = useState<TaxReportSummary | null>(null);
+  // Tagged with the filters it was loaded for, so a summary for other filters is never shown.
+  const [summary, setSummary] = useState<{ filtersKey: string; data: TaxReportSummary } | null>(null);
   const [summaryLoading, setSummaryLoading] = useState(false);
   const [summaryError, setSummaryError] = useState<string | null>(null);
   const [summaryReloadCount, setSummaryReloadCount] = useState(0);
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const [downloadingReportTypes, setDownloadingReportTypes] = useState<TaxReportExportType[]>([]);
   const downloadsInFlightRef = useRef(new Set<TaxReportExportType>());
+  // Bumped on every sign-in and sign-out, so a response for an earlier session is dropped.
+  const sessionGenerationRef = useRef(0);
+  const overviewRequestIdRef = useRef(0);
 
   // Account selection holds account ids plus UNASSIGNED_ACCOUNT, like the trade list's filter.
   const [accountSelection, setAccountSelection] = useState<string[]>([]);
@@ -355,11 +370,19 @@ export default function Reports() {
     logout();
   }, [logout]);
 
+  // Only the newest request may write, so a retry or an earlier session's late reply can't win.
   const loadOverview = useCallback(async () => {
+    const requestId = ++overviewRequestIdRef.current;
     setOverviewError(null);
     try {
-      setOverview(await fetchTaxYearOverview());
+      const latest = await fetchTaxYearOverview();
+      if (requestId === overviewRequestIdRef.current) {
+        setOverview(latest);
+      }
     } catch (error) {
+      if (requestId !== overviewRequestIdRef.current) {
+        return;
+      }
       if (isUnauthorized(error)) {
         handleUnauthorized();
         return;
@@ -375,9 +398,24 @@ export default function Reports() {
   }, [isSignedIn]);
 
   useEffect(() => {
+    sessionGenerationRef.current += 1;
+  }, [canViewReports]);
+
+  useEffect(() => {
     if (!canViewReports) {
+      // Nothing from one admin's session may carry over to the next sign-in.
+      overviewRequestIdRef.current += 1;
       setOverview(null);
+      setOverviewError(null);
       setAccounts([]);
+      setSelectedYear(null);
+      setAccountSelection([]);
+      setSymbols([]);
+      setAssetTypes([]);
+      setCurrencies([]);
+      setDirections([]);
+      setIncludeNotes(false);
+      setDownloadError(null);
       return;
     }
     void loadOverview();
@@ -411,11 +449,12 @@ export default function Reports() {
       return;
     }
     let active = true;
+    const filtersKey = reportFiltersKey;
     setSummaryLoading(true);
-    fetchTaxReportSummary(JSON.parse(reportFiltersKey) as TaxReportFilters)
+    fetchTaxReportSummary(JSON.parse(filtersKey) as TaxReportFilters)
       .then((loadedSummary) => {
         if (active) {
-          setSummary(loadedSummary);
+          setSummary({ filtersKey, data: loadedSummary });
         }
       })
       .catch((error: unknown) => {
@@ -451,6 +490,7 @@ export default function Reports() {
     if (yearSelection === null || downloadsInFlightRef.current.has(reportType)) {
       return;
     }
+    const sessionGeneration = sessionGenerationRef.current;
     downloadsInFlightRef.current.add(reportType);
     setDownloadingReportTypes(Array.from(downloadsInFlightRef.current));
     setDownloadError(null);
@@ -460,8 +500,13 @@ export default function Reports() {
         filters: reportFilters,
         includeNotes: reportType === "TRADE_LEDGER" && includeNotes,
       });
-      saveBlob(blob, filename);
+      if (sessionGeneration === sessionGenerationRef.current) {
+        saveBlob(blob, filename);
+      }
     } catch (error) {
+      if (sessionGeneration !== sessionGenerationRef.current) {
+        return;
+      }
       if (isUnauthorized(error)) {
         handleUnauthorized();
       } else {
@@ -474,8 +519,7 @@ export default function Reports() {
   };
 
   // A summary for other filters stays hidden while the new one loads.
-  const visibleSummary =
-    summary && yearSelection !== null && summary.taxYear === reportFilters.taxYear ? summary : null;
+  const visibleSummary = summary?.filtersKey === reportFiltersKey ? summary.data : null;
 
   return (
     <>
@@ -1188,7 +1232,7 @@ function PositionsTable({ positions }: { positions: PositionSummaryRow[] }) {
                 </TableCell>
                 <TableCell align="right">{row.tradeCount.toLocaleString()}</TableCell>
                 <TableCell align="right" sx={secondaryColumn}>
-                  {row.quantity.toLocaleString()}
+                  {row.quantity.toLocaleString(undefined, { maximumFractionDigits: 8 })}
                 </TableCell>
                 <TableCell align="right">{formatPrice(row.averageBuyPrice)}</TableCell>
                 <TableCell align="right">{formatPrice(row.averageSellPrice)}</TableCell>
