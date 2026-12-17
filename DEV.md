@@ -84,6 +84,12 @@ Local header auth is still available only when `VITE_USE_HEADER_AUTH=true`; prod
 
 Keep browser session auth same-site. The intended topology is `https://dev.tradelog.ca` or `https://www.tradelog.ca` calling an API on another `*.tradelog.ca` hostname. If the API moves to a different registrable domain, the backend must use `APP_SESSION_COOKIE_SAME_SITE=none` with `APP_SESSION_COOKIE_SECURE=true`.
 
+## Tax reports (admin preview)
+
+`/admin/reports` (`app/routes/reports.tsx`) shows a summary of your own closed trades and downloads accountant exports. Pick a tax year or **All years**, any accounts (including **Unassigned**), any symbols, or leave a filter empty for everything; every filter applies to the summary and to each export. The summary includes a **Positions** round-up per symbol, stock or option type, and side (average buy and sell prices, totals bought and sold, premium collected on short options, average P/L per trade and per share or contract). Exports are raw CSVs (transactions, with expiries and inferred assignments as their own rows, and the trade ledger) and computed reports: an Excel workbook and a PDF, both with a CRA view in CAD next to the tracker's lot view (pooled cost, gains by tax year, superficial losses, option premiums, margin interest). It is admin-only for now (linked from the Admin page, and the API answers `403` to everyone else) so reports can be tested before a paid tax year pass opens them up.
+
+Downloads take their filename from the server's `Content-Disposition` header, which names the year and filters (for example `tradelog-2025-trade-ledger-ibkr-AAPL.csv`). The API exposes that header through CORS; a response without it falls back to `tradelog-<year or all-years>-<report>.csv`. The API contract is in the backend repo at `transaction-api/docs/tax-reports.md`.
+
 ## SSR Security
 
 SSR requests are rejected unless the request host matches `VITE_PUBLIC_ORIGIN` or `VITE_PUBLIC_HOST_ALLOWLIST`. OpenGraph and Twitter image URLs are built from `VITE_PUBLIC_ORIGIN`, not from `Host` or `X-Forwarded-*` headers.
@@ -101,6 +107,7 @@ app/
 ├── api/              # API client functions and types
 │   ├── client.ts     # Fetch client, session credentials, CSRF handling
 │   ├── auth.ts       # Session login/logout API calls
+│   ├── reports.ts    # Tax report overview, summary and exports
 │   ├── trades.ts     # Trade API calls
 │   ├── users.ts      # User API calls
 │   └── types.ts      # TypeScript interfaces
@@ -116,6 +123,7 @@ app/
 ├── routes/           # Page components
 │   ├── home.tsx      # Main trading journal page
 │   ├── admin.tsx     # Admin panel
+│   ├── reports.tsx   # Admin tax reports (/admin/reports)
 │   └── share.tsx     # Shared trade view
 ├── utils/            # Utility functions
 │   └── shareLink.ts

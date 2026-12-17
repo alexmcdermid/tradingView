@@ -302,3 +302,104 @@ export interface ShareLinkResponse {
   accessCount: number;
   createdAt: string;
 }
+
+export interface TaxYearOverviewItem {
+  taxYear: number;
+  closedTradeCount: number;
+  // Symbols of the trades closed that year, alphabetical.
+  symbols: string[];
+}
+
+export interface TaxYearOverview {
+  currentTaxYear: number;
+  years: TaxYearOverviewItem[];
+}
+
+// Every field is optional and fields combine with AND. Accounts work like the trade list: the
+// selection is accountIds plus unassigned trades when includeUnassigned is true, and an empty
+// selection means every account. A null or missing taxYear means all years.
+export interface TaxReportFilters {
+  taxYear?: number | null;
+  accountIds?: string[];
+  includeUnassigned?: boolean;
+  symbols?: string[];
+  assetTypes?: AssetType[];
+  currencies?: Currency[];
+  directions?: TradeDirection[];
+}
+
+// Raw CSVs (transactions, trade ledger) and computed reports (Excel workbook, PDF) with the CRA view.
+export type TaxReportExportType = "TRANSACTIONS" | "TRADE_LEDGER" | "WORKBOOK" | "PDF_REPORT";
+
+export interface TaxReportExportRequest {
+  reportType: TaxReportExportType;
+  filters?: TaxReportFilters;
+  includeNotes?: boolean;
+}
+
+export interface SummaryRow {
+  key: string;
+  label: string;
+  currency: Currency;
+  taxFree: boolean | null;
+  tradeCount: number;
+  winningTrades: number;
+  losingTrades: number;
+  gains: number;
+  losses: number;
+  fees: number;
+  marginInterest: number;
+  netRealizedPnl: number;
+}
+
+export type TaxReportInstrument = "STOCK" | "OPTION_CALL" | "OPTION_PUT";
+
+// Round-up of one symbol, instrument, direction and currency. A long buys at entry and sells at exit,
+// a short sells at entry and buys back at exit, so totalSold on short options is premium collected.
+// Average prices are per share (the quoted option price); averageNetPnlPerUnit is per share or contract.
+export interface PositionSummaryRow {
+  symbol: string;
+  instrument: TaxReportInstrument;
+  direction: TradeDirection;
+  currency: Currency;
+  tradeCount: number;
+  winningTrades: number;
+  losingTrades: number;
+  quantity: number;
+  averageBuyPrice: number;
+  averageSellPrice: number;
+  totalBought: number;
+  totalSold: number;
+  fees: number;
+  marginInterest: number;
+  netRealizedPnl: number;
+  averageNetPnlPerTrade: number;
+  averageNetPnlPerUnit: number;
+  averageDaysHeld: number;
+}
+
+export interface MarginInterestAccrued {
+  currency: Currency;
+  tradeCount: number;
+  marginInterest: number;
+}
+
+export interface TaxReportSummary {
+  // Null for all years.
+  taxYear: number | null;
+  tradeCount: number;
+  // Null when no closed trade matches the filters.
+  firstClosedOn: string | null;
+  lastClosedOn: string | null;
+  repurchaseFlagCount: number;
+  totals: SummaryRow[];
+  years: SummaryRow[];
+  months: SummaryRow[];
+  accounts: SummaryRow[];
+  symbols: SummaryRow[];
+  positions: PositionSummaryRow[];
+  assetTypes: SummaryRow[];
+  taxTreatment: SummaryRow[];
+  // Interest accrued during the year by margin trades held in it, whenever they closed.
+  marginInterestAccrued: MarginInterestAccrued[];
+}
