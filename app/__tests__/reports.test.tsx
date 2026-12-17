@@ -1,0 +1,563 @@
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import type { ReactNode } from "react";
+import { createMemoryRouter, RouterProvider } from "react-router";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ApiError, type BlobDownload } from "../api/client";
+import type {
+  SummaryRow,
+  TaxReportExportRequest,
+  TaxReportFilters,
+  TaxReportSummary,
+  TaxYearOverview,
+  TaxYearOverviewItem,
+  TradingAccount,
+} from "../api/types";
+import Reports, { EXPORT_DISCLOSURE } from "../routes/reports";
+
+type AuthState = {
+  user: { sub: string; email?: string } | null;
+  token: string | null;
+  profile: { id: string; admin: boolean } | null;
+  initializing: boolean;
+  loginButton: ReactNode;
+  logout: () => void;
+};
+
+const authState: AuthState = {
+  user: null,
+  token: null,
+  profile: null,
+  initializing: false,
+  loginButton: <button>Sign in</button>,
+  logout: () => {},
+};
+
+vi.mock("../auth/AuthProvider", () => ({
+  useAuth: () => authState,
+}));
+
+const mockFetchTaxYearOverview = vi.fn<() => Promise<TaxYearOverview>>();
+const mockFetchTaxReportSummary = vi.fn<(filters: TaxReportFilters) => Promise<TaxReportSummary>>();
+const mockDownloadTaxReportExport =
+  vi.fn<(exportRequest: TaxReportExportRequest) => Promise<BlobDownload>>();
+const mockListUserAccounts = vi.fn<() => Promise<TradingAccount[]>>();
+
+vi.mock("../api/reports", () => ({
+  fetchTaxYearOverview: () => mockFetchTaxYearOverview(),
+  fetchTaxReportSummary: (filters: TaxReportFilters) => mockFetchTaxReportSummary(filters),
+  downloadTaxReportExport: (exportRequest: TaxReportExportRequest) =>
+    mockDownloadTaxReportExport(exportRequest),
+}));
+
+vi.mock("../api/users", () => ({
+  listUserAccounts: () => mockListUserAccounts(),
+}));
+
+const NO_FILTERS: Omit<TaxReportFilters, "taxYear"> = {
+  accountIds: [],
+  includeUnassigned: false,
+  symbols: [],
+  assetTypes: [],
+  currencies: [],
+  directions: [],
+};
+
+function yearItem(taxYear: number, closedTradeCount = 0, symbols: string[] = []): TaxYearOverviewItem {
+  return { taxYear, closedTradeCount, symbols };
+}
+
+function buildOverview(overrides: Partial<TaxYearOverview> = {}): TaxYearOverview {
+  return {
+    currentTaxYear: 2026,
+    years: [
+      yearItem(2026, 120, ["NVDA", "SHOP"]),
+      yearItem(2025, 412, ["AAPL", "MSFT"]),
+    ],
+    ...overrides,
+  };
+}
+
+function summaryRow(overrides: Partial<SummaryRow>): SummaryRow {
+  return {
+    key: "ALL",
+    label: "All trades",
+    currency: "USD",
+    taxFree: null,
+    tradeCount: 0,
+    winningTrades: 0,
+    losingTrades: 0,
+    gains: 0,
+    losses: 0,
+    fees: 0,
+    marginInterest: 0,
+    netRealizedPnl: 0,
+    ...overrides,
+  };
+}
+
+function buildSummary(overrides: Partial<TaxReportSummary> = {}): TaxReportSummary {
+  const usdTotals = summaryRow({
+    currency: "USD",
+    tradeCount: 31,
+    winningTrades: 19,
+    losingTrades: 11,
+    gains: 4210.55,
+    losses: -1980.1,
+    fees: 61.25,
+    marginInterest: 3.1,
+    netRealizedPnl: 2230.45,
+  });
+  const cadTotals = summaryRow({
+    currency: "CAD",
+    tradeCount: 10,
+    winningTrades: 4,
+    losingTrades: 6,
+    gains: 300,
+    losses: -800,
+    fees: 20,
+    netRealizedPnl: -500,
+  });
+  return {
+    taxYear: 2025,
+    tradeCount: 41,
+    firstClosedOn: "2025-01-03",
+    lastClosedOn: "2025-12-30",
+    repurchaseFlagCount: 7,
+    totals: [cadTotals, usdTotals],
+    years: [
+      { ...cadTotals, key: "2025", label: "2025" },
+      { ...usdTotals, key: "2025", label: "2025" },
+    ],
+    months: [
+      { ...usdTotals, key: "2025-01", label: "2025-01" },
+      { ...cadTotals, key: "2025-02", label: "2025-02" },
+    ],
+    accounts: [
+      { ...cadTotals, key: "acct-tfsa", label: "TFSA", taxFree: true },
+      { ...usdTotals, key: "UNASSIGNED", label: "Unassigned", taxFree: false },
+    ],
+    symbols: Array.from({ length: 11 }, (_, index) =>
+      summaryRow({
+        key: `SYM${index + 1}`,
+        label: `SYM${index + 1}`,
+        tradeCount: 1,
+        netRealizedPnl: 100 - index,
+      })
+    ),
+    assetTypes: [{ ...usdTotals, key: "STOCK", label: "Stocks" }],
+    taxTreatment: [
+      { ...usdTotals, key: "TAXABLE", label: "Taxable accounts", taxFree: false },
+      { ...cadTotals, key: "TAX_FREE", label: "Tax-free accounts", taxFree: true },
+    ],
+    marginInterestAccrued: [{ currency: "USD", tradeCount: 2, marginInterest: 41.1 }],
+    ...overrides,
+  };
+}
+
+function emptySummary(taxYear: number | null): TaxReportSummary {
+  return buildSummary({
+    taxYear,
+    tradeCount: 0,
+    firstClosedOn: null,
+    lastClosedOn: null,
+    repurchaseFlagCount: 0,
+    totals: [],
+    years: [],
+    months: [],
+    accounts: [],
+    symbols: [],
+    assetTypes: [],
+    taxTreatment: [],
+    marginInterestAccrued: [],
+  });
+}
+
+function account(id: string, name: string, taxFree = false): TradingAccount {
+  return {
+    id,
+    name,
+    taxFree,
+    defaultStockFees: 0,
+    defaultOptionFees: 0,
+    defaultMarginRateUsd: 0,
+    defaultMarginRateCad: 0,
+    createdAt: "2025-01-01T00:00:00Z",
+    updatedAt: "2025-01-01T00:00:00Z",
+  };
+}
+
+function formatMoney(value: number, currency: string) {
+  return `${value.toLocaleString(undefined, {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })} ${currency}`;
+}
+
+function formatPercent(value: number) {
+  return new Intl.NumberFormat(undefined, { style: "percent", maximumFractionDigits: 1 }).format(
+    value
+  );
+}
+
+function renderReports(initialEntry = "/admin/reports") {
+  const router = createMemoryRouter(
+    [
+      { path: "/admin/reports", element: <Reports /> },
+      { path: "/admin", element: <div>Admin page</div> },
+    ],
+    { initialEntries: [initialEntry] }
+  );
+  render(<RouterProvider router={router} />);
+  return router;
+}
+
+describe("Reports route", () => {
+  beforeEach(() => {
+    authState.user = { sub: "user-1", email: "admin@example.com" };
+    authState.token = "cookie-session";
+    authState.profile = { id: "profile-1", admin: true };
+    authState.initializing = false;
+    authState.logout = vi.fn();
+    mockFetchTaxYearOverview.mockReset().mockResolvedValue(buildOverview());
+    mockListUserAccounts.mockReset().mockResolvedValue([]);
+    mockFetchTaxReportSummary
+      .mockReset()
+      .mockImplementation(async (filters) => buildSummary({ taxYear: filters.taxYear ?? null }));
+    mockDownloadTaxReportExport.mockReset().mockResolvedValue({
+      blob: new Blob(["trade_id\r\n"], { type: "text/csv" }),
+      filename: "tradelog-2025-trade-ledger.csv",
+    });
+    Object.defineProperty(URL, "createObjectURL", {
+      configurable: true,
+      writable: true,
+      value: vi.fn(() => "blob:tradelog-export"),
+    });
+    Object.defineProperty(URL, "revokeObjectURL", {
+      configurable: true,
+      writable: true,
+      value: vi.fn(),
+    });
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it("prompts sign-in without calling the API when signed out", () => {
+    authState.user = null;
+    authState.token = null;
+    authState.profile = null;
+
+    renderReports();
+
+    expect(screen.getByRole("heading", { name: "Tax reports" })).toBeInTheDocument();
+    expect(screen.getByText("Sign in to view your tax reports.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Sign in" })).toBeInTheDocument();
+    expect(mockFetchTaxYearOverview).not.toHaveBeenCalled();
+  });
+
+  it("tells signed-in users who are not admins that reports are admin-only, without calling the API", () => {
+    authState.profile = { id: "profile-1", admin: false };
+
+    renderReports();
+
+    expect(
+      screen.getByText("Tax reports are in preview and available to admins only for now.")
+    ).toBeInTheDocument();
+    expect(mockFetchTaxYearOverview).not.toHaveBeenCalled();
+    expect(mockListUserAccounts).not.toHaveBeenCalled();
+    expect(mockFetchTaxReportSummary).not.toHaveBeenCalled();
+  });
+
+  it("offers all years and each tax year, defaulting to the newest finished year", async () => {
+    renderReports();
+
+    const tiles = await screen.findAllByRole("button", { name: /^(All years|20\d\d) / });
+    expect(tiles.map((tile) => tile.textContent)).toEqual([
+      "All years532 closed trades",
+      "2026120 closed trades",
+      "2025412 closed trades",
+    ]);
+    expect(tiles[2]).toHaveAttribute("aria-pressed", "true");
+    expect(await screen.findByRole("heading", { name: "2025 summary" })).toBeInTheDocument();
+    expect(mockFetchTaxReportSummary).toHaveBeenLastCalledWith({ taxYear: 2025, ...NO_FILTERS });
+  });
+
+  it("falls back to the current year when no finished year has trades", async () => {
+    mockFetchTaxYearOverview.mockResolvedValue(
+      buildOverview({ currentTaxYear: 2027, years: [yearItem(2027)] })
+    );
+    mockFetchTaxReportSummary.mockResolvedValue(emptySummary(2027));
+
+    renderReports();
+
+    expect(await screen.findByRole("button", { name: /^2027 / })).toHaveAttribute("aria-pressed", "true");
+    expect(await screen.findByText("No closed trades in 2027 match these filters.")).toBeInTheDocument();
+  });
+
+  it("reports on every year when All years is picked", async () => {
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    const user = userEvent.setup();
+
+    renderReports();
+    await screen.findByRole("heading", { name: "2025 summary" });
+    await user.click(screen.getByRole("button", { name: /^All years / }));
+
+    expect(await screen.findByRole("heading", { name: "All years summary" })).toBeInTheDocument();
+    expect(mockFetchTaxReportSummary).toHaveBeenLastCalledWith({ taxYear: null, ...NO_FILTERS });
+    expect(await screen.findByRole("table", { name: "By year" })).toBeInTheDocument();
+    expect(screen.queryByRole("table", { name: "By month" })).not.toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Margin interest accrued across all years" })).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Download CSV: Annual summary" }));
+    await waitFor(() =>
+      expect(mockDownloadTaxReportExport).toHaveBeenLastCalledWith({
+        reportType: "ANNUAL_SUMMARY",
+        filters: { taxYear: null, ...NO_FILTERS },
+        includeNotes: false,
+      })
+    );
+  });
+
+  it("opens the year named in the URL, including all years", async () => {
+    renderReports("/admin/reports?year=all");
+
+    expect(await screen.findByRole("heading", { name: "All years summary" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^All years / })).toHaveAttribute("aria-pressed", "true");
+  });
+
+  it("renders per-currency totals, margin interest accrued, the breakdowns and the repurchase callout", async () => {
+    renderReports();
+
+    const usdTotals = await screen.findByRole("region", { name: "USD totals" });
+    expect(within(usdTotals).getByText(formatMoney(2230.45, "USD"))).toBeInTheDocument();
+    expect(within(usdTotals).getByText("31")).toBeInTheDocument();
+    expect(within(usdTotals).getByText(formatPercent(19 / 30))).toBeInTheDocument();
+    expect(within(usdTotals).getByText(formatMoney(64.35, "USD"))).toBeInTheDocument();
+
+    const cadTotals = screen.getByRole("region", { name: "CAD totals" });
+    expect(within(cadTotals).getByText(formatMoney(-500, "CAD"))).toBeInTheDocument();
+    expect(within(cadTotals).getByText(formatPercent(4 / 10))).toBeInTheDocument();
+
+    const marginPanel = screen.getByRole("region", { name: "Margin interest accrued" });
+    expect(within(marginPanel).getByRole("heading", { name: "Margin interest accrued in 2025" })).toBeInTheDocument();
+    expect(within(marginPanel).getByText(formatMoney(41.1, "USD"))).toBeInTheDocument();
+    expect(within(marginPanel).getByText("2 margin trades")).toBeInTheDocument();
+
+    expect(screen.getByRole("table", { name: "By month" })).toBeInTheDocument();
+    expect(screen.queryByRole("table", { name: "By year" })).not.toBeInTheDocument();
+    const accountsTable = screen.getByRole("table", { name: "By account" });
+    const tfsaRow = within(accountsTable).getByText("TFSA").closest("tr");
+    expect(within(tfsaRow as HTMLElement).getByText("Tax-free")).toBeInTheDocument();
+    const symbolsTable = screen.getByRole("table", { name: "Top symbols" });
+    expect(within(symbolsTable).getByText("SYM10")).toBeInTheDocument();
+    expect(within(symbolsTable).queryByText("SYM11")).not.toBeInTheDocument();
+    expect(screen.getByRole("table", { name: "By asset type" })).toBeInTheDocument();
+    expect(screen.getByRole("table", { name: "Taxable vs tax-free" })).toBeInTheDocument();
+
+    // Static notes, so screen readers don't announce them as alerts on every filter change.
+    expect(screen.getAllByRole("note").map((note) => note.textContent)).toEqual([
+      expect.stringContaining("7 losses have a same-symbol position"),
+      EXPORT_DISCLOSURE,
+    ]);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("shows margin interest accrued even when no trade closed in the year", async () => {
+    mockFetchTaxReportSummary.mockResolvedValue({
+      ...emptySummary(2025),
+      marginInterestAccrued: [{ currency: "USD", tradeCount: 1, marginInterest: 10 }],
+    });
+
+    renderReports();
+
+    expect(await screen.findByText("No closed trades in 2025 match these filters.")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Margin interest accrued in 2025" })).toBeInTheDocument();
+    expect(screen.queryByRole("table", { name: "By month" })).not.toBeInTheDocument();
+  });
+
+  it("mixes accounts, unassigned trades and symbols in the summary and every export", async () => {
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    mockListUserAccounts.mockResolvedValue([account("acct-1", "Margin"), account("acct-2", "TFSA", true)]);
+    const user = userEvent.setup();
+
+    renderReports();
+    await screen.findByRole("region", { name: "USD totals" });
+    const exportsPanel = screen.getByRole("region", { name: "Exports" });
+    expect(exportsPanel).toHaveTextContent("CSV files for: 2025 · All accounts · All symbols");
+    expect(screen.getByRole("button", { name: "Clear filters" })).toBeDisabled();
+
+    await user.click(screen.getByRole("combobox", { name: "Accounts" }));
+    await user.click(await screen.findByRole("option", { name: "Margin" }));
+    await user.click(await screen.findByRole("option", { name: "Unassigned" }));
+    await user.keyboard("{Escape}");
+
+    await user.click(screen.getByRole("combobox", { name: "Symbols" }));
+    await user.click(await screen.findByRole("option", { name: "AAPL" }));
+    await user.keyboard(" msft {Enter}{Escape}");
+
+    const expectedFilters: TaxReportFilters = {
+      ...NO_FILTERS,
+      taxYear: 2025,
+      accountIds: ["acct-1"],
+      includeUnassigned: true,
+      symbols: ["AAPL", "MSFT"],
+    };
+    await waitFor(() => expect(mockFetchTaxReportSummary).toHaveBeenLastCalledWith(expectedFilters));
+    expect(exportsPanel).toHaveTextContent("CSV files for: 2025 · Margin, Unassigned · AAPL, MSFT");
+
+    await user.click(screen.getByLabelText("Include trade notes"));
+    await user.click(screen.getByRole("button", { name: "Download CSV: Trade ledger" }));
+    await waitFor(() =>
+      expect(mockDownloadTaxReportExport).toHaveBeenLastCalledWith({
+        reportType: "TRADE_LEDGER",
+        filters: expectedFilters,
+        includeNotes: true,
+      })
+    );
+    await user.click(screen.getByRole("button", { name: "Download CSV: Dispositions" }));
+    await waitFor(() =>
+      expect(mockDownloadTaxReportExport).toHaveBeenLastCalledWith({
+        reportType: "DISPOSITIONS",
+        filters: expectedFilters,
+        includeNotes: false,
+      })
+    );
+
+    await user.click(screen.getByRole("button", { name: "Clear filters" }));
+    await waitFor(() =>
+      expect(mockFetchTaxReportSummary).toHaveBeenLastCalledWith({ taxYear: 2025, ...NO_FILTERS })
+    );
+    expect(exportsPanel).toHaveTextContent("CSV files for: 2025 · All accounts · All symbols");
+  });
+
+  it("filters to unassigned trades only", async () => {
+    mockListUserAccounts.mockResolvedValue([account("acct-1", "Margin")]);
+    const user = userEvent.setup();
+
+    renderReports();
+    await screen.findByRole("region", { name: "USD totals" });
+    await user.click(screen.getByRole("combobox", { name: "Accounts" }));
+    await user.click(await screen.findByRole("option", { name: "Unassigned" }));
+
+    await waitFor(() =>
+      expect(mockFetchTaxReportSummary).toHaveBeenLastCalledWith({
+        ...NO_FILTERS,
+        taxYear: 2025,
+        includeUnassigned: true,
+      })
+    );
+  });
+
+  it("suggests the selected year's symbols, or every year's for all years", async () => {
+    const user = userEvent.setup();
+
+    renderReports();
+    await screen.findByRole("region", { name: "USD totals" });
+    await user.click(screen.getByRole("combobox", { name: "Symbols" }));
+    const yearOptions = await screen.findAllByRole("option");
+    expect(yearOptions.map((option) => option.textContent)).toEqual(["AAPL", "MSFT"]);
+    await user.keyboard("{Escape}");
+
+    await user.click(screen.getByRole("button", { name: /^All years / }));
+    await user.click(screen.getByRole("combobox", { name: "Symbols" }));
+    const allYearOptions = await screen.findAllByRole("option");
+    expect(allYearOptions.map((option) => option.textContent)).toEqual(["AAPL", "MSFT", "NVDA", "SHOP"]);
+  });
+
+  it("saves the export under the server filename and revokes the object URL", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+    const savedFiles: { href: string; download: string }[] = [];
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (
+      this: HTMLAnchorElement
+    ) {
+      savedFiles.push({ href: this.href, download: this.download });
+    });
+    mockDownloadTaxReportExport.mockResolvedValue({
+      blob: new Blob(["trade_id\r\n"], { type: "text/csv" }),
+      filename: "tradelog-2025-trade-ledger-margin-AAPL.csv",
+    });
+
+    renderReports();
+    await user.click(await screen.findByRole("button", { name: "Download CSV: Trade ledger" }));
+
+    await waitFor(() =>
+      expect(savedFiles).toEqual([
+        { href: "blob:tradelog-export", download: "tradelog-2025-trade-ledger-margin-AAPL.csv" },
+      ])
+    );
+    expect(URL.revokeObjectURL).not.toHaveBeenCalled();
+    await act(() => vi.advanceTimersByTimeAsync(10_000));
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:tradelog-export");
+  });
+
+  it("ignores repeat clicks on an export that is downloading without disabling it", async () => {
+    const user = userEvent.setup();
+    mockDownloadTaxReportExport.mockImplementation(() => new Promise<BlobDownload>(() => {}));
+
+    renderReports();
+    const downloadButton = await screen.findByRole("button", { name: "Download CSV: Trade ledger" });
+    await user.click(downloadButton);
+    expect(downloadButton).toHaveAttribute("aria-disabled", "true");
+    expect(downloadButton).not.toBeDisabled();
+    await user.click(downloadButton);
+    await user.keyboard("{Enter}");
+
+    expect(downloadButton).toHaveFocus();
+    expect(mockDownloadTaxReportExport).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps a failed summary with a retry while downloads succeed", async () => {
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    mockFetchTaxReportSummary
+      .mockRejectedValueOnce(new ApiError("Reports are unavailable", 500))
+      .mockResolvedValue(buildSummary());
+    const user = userEvent.setup();
+
+    renderReports();
+    const summarySection = await screen.findByRole("region", { name: "2025 summary" });
+    expect(await within(summarySection).findByText("Reports are unavailable")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Download CSV: Trade ledger" }));
+    await waitFor(() => expect(HTMLAnchorElement.prototype.click).toHaveBeenCalledTimes(1));
+    expect(within(summarySection).getByText("Reports are unavailable")).toBeInTheDocument();
+
+    await user.click(within(summarySection).getByRole("button", { name: "Retry" }));
+
+    expect(await screen.findByRole("region", { name: "USD totals" })).toBeInTheDocument();
+    expect(screen.queryByText("Reports are unavailable")).not.toBeInTheDocument();
+  });
+
+  it("shows a failed export next to the export buttons", async () => {
+    mockDownloadTaxReportExport.mockRejectedValue(new ApiError("Account access denied", 403));
+    const user = userEvent.setup();
+
+    renderReports();
+    await user.click(await screen.findByRole("button", { name: "Download CSV: Dispositions" }));
+
+    const exportsPanel = screen.getByRole("region", { name: "Exports" });
+    expect(await within(exportsPanel).findByText("Account access denied")).toBeInTheDocument();
+    expect(authState.logout).not.toHaveBeenCalled();
+  });
+
+  it("signs out with a session-expired prompt on 401", async () => {
+    authState.logout = vi.fn(() => {
+      authState.user = null;
+      authState.token = null;
+      authState.profile = null;
+    });
+    mockFetchTaxYearOverview.mockRejectedValue(new ApiError("Unauthorized", 401));
+
+    renderReports();
+
+    expect(
+      await screen.findByText("Your session expired. Sign in again to view your tax reports.")
+    ).toBeInTheDocument();
+    expect(authState.logout).toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Sign in" })).toBeInTheDocument();
+  });
+});
