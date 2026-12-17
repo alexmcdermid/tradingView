@@ -39,9 +39,11 @@ import type {
   AssetType,
   Currency,
   MarginInterestAccrued,
+  PositionSummaryRow,
   SummaryRow,
   TaxReportExportType,
   TaxReportFilters,
+  TaxReportInstrument,
   TaxReportSummary,
   TaxYearOverview,
   TradeDirection,
@@ -81,28 +83,62 @@ const DIRECTION_OPTIONS: SelectOption<TradeDirection>[] = [
   { value: "SHORT", label: "Short" },
 ];
 
-const TAX_REPORT_EXPORTS: { reportType: TaxReportExportType; name: string; description: string }[] = [
+const INSTRUMENT_LABELS: Record<TaxReportInstrument, string> = {
+  STOCK: "Stock",
+  OPTION_CALL: "Call",
+  OPTION_PUT: "Put",
+};
+
+const DIRECTION_LABELS: Record<TradeDirection, string> = {
+  LONG: "Long",
+  SHORT: "Short",
+};
+
+const TAX_REPORT_EXPORTS: {
+  reportType: TaxReportExportType;
+  name: string;
+  description: string;
+  format: "PDF" | "CSV";
+}[] = [
+  {
+    reportType: "PDF_REPORT",
+    name: "PDF report",
+    description:
+      "The summary as a printable report: totals, margin interest, position round-ups, and breakdowns by period and account.",
+    format: "PDF",
+  },
   {
     reportType: "TRADE_LEDGER",
     name: "Trade ledger",
     description: "Every closed trade as recorded, with fees, margin interest and recorded realized P/L.",
+    format: "CSV",
   },
   {
     reportType: "DISPOSITIONS",
     name: "Dispositions",
     description: "Proceeds and cost for each closed trade in taxable accounts, for your accountant.",
+    format: "CSV",
   },
   {
     reportType: "ANNUAL_SUMMARY",
     name: "Annual summary",
     description:
       "Totals by year, month, account, symbol, asset type and tax treatment, plus margin interest accrued, in one file.",
+    format: "CSV",
+  },
+  {
+    reportType: "POSITION_SUMMARY",
+    name: "Position summary",
+    description:
+      "One row per symbol, stock or option type, and side: average buy and sell prices, totals bought and sold, and average P/L.",
+    format: "CSV",
   },
   {
     reportType: "REPURCHASE_REVIEW",
     name: "Repurchase review",
     description:
       "A review list of losses with a same-symbol position opened within 30 days. No adjustments are applied.",
+    format: "CSV",
   },
 ];
 
@@ -179,6 +215,11 @@ function formatMoney(value: number, currency: string) {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   })} ${currency}`;
+}
+
+// Option and stock prices keep up to 4 decimals, like the recorded prices.
+function formatPrice(value: number) {
+  return value.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 });
 }
 
 function formatWinRate(row: SummaryRow) {
@@ -553,6 +594,9 @@ export default function Reports() {
                 error={summaryError}
                 onRetry={() => setSummaryReloadCount((count) => count + 1)}
               />
+              {visibleSummary && visibleSummary.positions.length > 0 && (
+                <PositionsTable positions={visibleSummary.positions} />
+              )}
               <ExportsPanel
                 selectionDescription={describeSelection(
                   yearSelection,
@@ -1027,7 +1071,7 @@ function ExportsPanel({
         Exports
       </Typography>
       <Typography variant="body2" color="text.secondary">
-        CSV files for: <strong>{selectionDescription}</strong>
+        Files for: <strong>{selectionDescription}</strong>
       </Typography>
       <Stack divider={<Divider flexItem />} sx={{ mt: 1 }}>
         {TAX_REPORT_EXPORTS.map((report) => {
@@ -1062,7 +1106,7 @@ function ExportsPanel({
               <Button
                 variant="outlined"
                 size="small"
-                aria-label={`Download CSV: ${report.name}`}
+                aria-label={`Download ${report.format}: ${report.name}`}
                 startIcon={
                   downloading ? <CircularProgress size={16} color="inherit" /> : <DownloadIcon />
                 }
@@ -1071,7 +1115,7 @@ function ExportsPanel({
                 onClick={() => onDownload(report.reportType)}
                 sx={{ whiteSpace: "nowrap", flexShrink: 0 }}
               >
-                Download CSV
+                Download {report.format}
               </Button>
             </Stack>
           );
@@ -1085,6 +1129,92 @@ function ExportsPanel({
       <Alert severity="info" variant="outlined" role="note" sx={{ mt: 2 }}>
         {EXPORT_DISCLOSURE}
       </Alert>
+    </Paper>
+  );
+}
+
+function PositionsTable({ positions }: { positions: PositionSummaryRow[] }) {
+  const secondaryColumn = { display: { xs: "none", md: "table-cell" } };
+  return (
+    <Paper
+      variant="outlined"
+      component="section"
+      aria-labelledby="positions-heading"
+      sx={{ p: { xs: 2, sm: 3 }, minWidth: 0 }}
+    >
+      <Typography id="positions-heading" variant="h6" component="h2">
+        Positions
+      </Typography>
+      <Typography variant="body2" color="text.secondary">
+        Round-up per symbol, stock or option type, and side. Shorts sell at entry and buy back at exit,
+        so total sold on short options is the premium collected. Average prices are per share (the
+        quoted option price); P/L per unit is per share or per contract.
+      </Typography>
+      <TableContainer sx={{ mt: 1 }}>
+        <Table size="small" aria-label="Positions" sx={COMPACT_TABLE_SX}>
+          <TableHead>
+            <TableRow>
+              <TableCell>Position</TableCell>
+              <TableCell align="right">Trades</TableCell>
+              <TableCell align="right" sx={secondaryColumn}>
+                Quantity
+              </TableCell>
+              <TableCell align="right">Avg buy</TableCell>
+              <TableCell align="right">Avg sell</TableCell>
+              <TableCell align="right" sx={secondaryColumn}>
+                Total bought
+              </TableCell>
+              <TableCell align="right" sx={secondaryColumn}>
+                Total sold
+              </TableCell>
+              <TableCell align="right">Net realized P/L</TableCell>
+              <TableCell align="right" sx={secondaryColumn}>
+                Avg P/L per trade
+              </TableCell>
+              <TableCell align="right" sx={secondaryColumn}>
+                Avg P/L per unit
+              </TableCell>
+              <TableCell align="right" sx={secondaryColumn}>
+                Avg days held
+              </TableCell>
+            </TableRow>
+          </TableHead>
+          <TableBody>
+            {positions.map((row) => (
+              <TableRow key={`${row.symbol}:${row.instrument}:${row.direction}:${row.currency}`}>
+                <TableCell sx={{ whiteSpace: "nowrap" }}>
+                  <strong>{row.symbol}</strong> {INSTRUMENT_LABELS[row.instrument]}{" "}
+                  {DIRECTION_LABELS[row.direction]} · {row.currency}
+                </TableCell>
+                <TableCell align="right">{row.tradeCount.toLocaleString()}</TableCell>
+                <TableCell align="right" sx={secondaryColumn}>
+                  {row.quantity.toLocaleString()}
+                </TableCell>
+                <TableCell align="right">{formatPrice(row.averageBuyPrice)}</TableCell>
+                <TableCell align="right">{formatPrice(row.averageSellPrice)}</TableCell>
+                <TableCell align="right" sx={secondaryColumn}>
+                  {formatMoney(row.totalBought, row.currency)}
+                </TableCell>
+                <TableCell align="right" sx={secondaryColumn}>
+                  {formatMoney(row.totalSold, row.currency)}
+                </TableCell>
+                <TableCell align="right" sx={{ color: pnlColor(row.netRealizedPnl), whiteSpace: "nowrap" }}>
+                  {formatMoney(row.netRealizedPnl, row.currency)}
+                </TableCell>
+                <TableCell align="right" sx={secondaryColumn}>
+                  {formatMoney(row.averageNetPnlPerTrade, row.currency)}
+                </TableCell>
+                <TableCell align="right" sx={secondaryColumn}>
+                  {formatMoney(row.averageNetPnlPerUnit, row.currency)}
+                </TableCell>
+                <TableCell align="right" sx={secondaryColumn}>
+                  {row.averageDaysHeld.toLocaleString(undefined, { maximumFractionDigits: 1 })}
+                </TableCell>
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+      </TableContainer>
     </Paper>
   );
 }

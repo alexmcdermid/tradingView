@@ -66,4 +66,16 @@ describe("downloadTaxReportExport", () => {
     expect(yearDownload.filename).toBe("tradelog-2024-repurchase-review.csv");
     expect(allYearsDownload.filename).toBe("tradelog-all-years-annual-summary.csv");
   });
+
+  it("asks for a PDF and falls back to a .pdf name for the PDF report", async () => {
+    const sentRequests = mockExportResponse({});
+
+    const download = await downloadTaxReportExport({
+      reportType: "PDF_REPORT",
+      filters: { taxYear: 2025, symbols: ["AAPL"] },
+    });
+
+    expect(download.filename).toBe("tradelog-2025-report.pdf");
+    expect(new Headers(sentRequests[0].init?.headers).get("Accept")).toBe("application/pdf, application/json");
+  });
 });

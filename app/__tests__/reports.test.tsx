@@ -5,6 +5,7 @@ import { createMemoryRouter, RouterProvider } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError, type BlobDownload } from "../api/client";
 import type {
+  PositionSummaryRow,
   SummaryRow,
   TaxReportExportRequest,
   TaxReportFilters,
@@ -96,6 +97,29 @@ function summaryRow(overrides: Partial<SummaryRow>): SummaryRow {
   };
 }
 
+function shortCallsPosition(): PositionSummaryRow {
+  return {
+    symbol: "AAPL",
+    instrument: "OPTION_CALL",
+    direction: "SHORT",
+    currency: "USD",
+    tradeCount: 9,
+    winningTrades: 7,
+    losingTrades: 2,
+    quantity: 9,
+    averageBuyPrice: 0.7278,
+    averageSellPrice: 2.35,
+    totalBought: 655,
+    totalSold: 2115,
+    fees: 11.7,
+    marginInterest: 0,
+    netRealizedPnl: 1448.3,
+    averageNetPnlPerTrade: 160.92,
+    averageNetPnlPerUnit: 160.92,
+    averageDaysHeld: 22,
+  };
+}
+
 function buildSummary(overrides: Partial<TaxReportSummary> = {}): TaxReportSummary {
   const usdTotals = summaryRow({
     currency: "USD",
@@ -145,6 +169,7 @@ function buildSummary(overrides: Partial<TaxReportSummary> = {}): TaxReportSumma
         netRealizedPnl: 100 - index,
       })
     ),
+    positions: [shortCallsPosition()],
     assetTypes: [{ ...usdTotals, key: "STOCK", label: "Stocks" }],
     taxTreatment: [
       { ...usdTotals, key: "TAXABLE", label: "Taxable accounts", taxFree: false },
@@ -167,6 +192,7 @@ function emptySummary(taxYear: number | null): TaxReportSummary {
     months: [],
     accounts: [],
     symbols: [],
+    positions: [],
     assetTypes: [],
     taxTreatment: [],
     marginInterestAccrued: [],
@@ -358,6 +384,13 @@ describe("Reports route", () => {
     expect(screen.getByRole("table", { name: "By asset type" })).toBeInTheDocument();
     expect(screen.getByRole("table", { name: "Taxable vs tax-free" })).toBeInTheDocument();
 
+    const positionsTable = screen.getByRole("table", { name: "Positions" });
+    const shortCallsRow = within(positionsTable).getByText("AAPL").closest("tr") as HTMLElement;
+    expect(shortCallsRow).toHaveTextContent("AAPL Call Short · USD");
+    expect(within(shortCallsRow).getByText((0.7278).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 }))).toBeInTheDocument();
+    expect(within(shortCallsRow).getByText(formatMoney(2115, "USD"))).toBeInTheDocument();
+    expect(within(shortCallsRow).getAllByText(formatMoney(160.92, "USD"))).toHaveLength(2);
+
     // Static notes, so screen readers don't announce them as alerts on every filter change.
     expect(screen.getAllByRole("note").map((note) => note.textContent)).toEqual([
       expect.stringContaining("7 losses have a same-symbol position"),
@@ -377,6 +410,36 @@ describe("Reports route", () => {
     expect(await screen.findByText("No closed trades in 2025 match these filters.")).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "Margin interest accrued in 2025" })).toBeInTheDocument();
     expect(screen.queryByRole("table", { name: "By month" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("table", { name: "Positions" })).not.toBeInTheDocument();
+  });
+
+  it("downloads the PDF report and the position summary with the current filters", async () => {
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    const user = userEvent.setup();
+
+    renderReports();
+    await screen.findByRole("region", { name: "USD totals" });
+    await user.click(screen.getByRole("combobox", { name: "Symbols" }));
+    await user.click(await screen.findByRole("option", { name: "AAPL" }));
+    await user.keyboard("{Escape}");
+    const filters: TaxReportFilters = { ...NO_FILTERS, taxYear: 2025, symbols: ["AAPL"] };
+
+    await user.click(screen.getByRole("button", { name: "Download PDF: PDF report" }));
+    await waitFor(() =>
+      expect(mockDownloadTaxReportExport).toHaveBeenLastCalledWith({
+        reportType: "PDF_REPORT",
+        filters,
+        includeNotes: false,
+      })
+    );
+    await user.click(screen.getByRole("button", { name: "Download CSV: Position summary" }));
+    await waitFor(() =>
+      expect(mockDownloadTaxReportExport).toHaveBeenLastCalledWith({
+        reportType: "POSITION_SUMMARY",
+        filters,
+        includeNotes: false,
+      })
+    );
   });
 
   it("mixes accounts, unassigned trades and symbols in the summary and every export", async () => {
@@ -387,7 +450,7 @@ describe("Reports route", () => {
     renderReports();
     await screen.findByRole("region", { name: "USD totals" });
     const exportsPanel = screen.getByRole("region", { name: "Exports" });
-    expect(exportsPanel).toHaveTextContent("CSV files for: 2025 · All accounts · All symbols");
+    expect(exportsPanel).toHaveTextContent("Files for: 2025 · All accounts · All symbols");
     expect(screen.getByRole("button", { name: "Clear filters" })).toBeDisabled();
 
     await user.click(screen.getByRole("combobox", { name: "Accounts" }));
@@ -407,7 +470,7 @@ describe("Reports route", () => {
       symbols: ["AAPL", "MSFT"],
     };
     await waitFor(() => expect(mockFetchTaxReportSummary).toHaveBeenLastCalledWith(expectedFilters));
-    expect(exportsPanel).toHaveTextContent("CSV files for: 2025 · Margin, Unassigned · AAPL, MSFT");
+    expect(exportsPanel).toHaveTextContent("Files for: 2025 · Margin, Unassigned · AAPL, MSFT");
 
     await user.click(screen.getByLabelText("Include trade notes"));
     await user.click(screen.getByRole("button", { name: "Download CSV: Trade ledger" }));
@@ -431,7 +494,7 @@ describe("Reports route", () => {
     await waitFor(() =>
       expect(mockFetchTaxReportSummary).toHaveBeenLastCalledWith({ taxYear: 2025, ...NO_FILTERS })
     );
-    expect(exportsPanel).toHaveTextContent("CSV files for: 2025 · All accounts · All symbols");
+    expect(exportsPanel).toHaveTextContent("Files for: 2025 · All accounts · All symbols");
   });
 
   it("filters to unassigned trades only", async () => {

@@ -7,11 +7,14 @@ import type {
   TaxYearOverview,
 } from "./types";
 
-const EXPORT_FILENAME_SLUGS: Record<TaxReportExportType, string> = {
-  TRADE_LEDGER: "trade-ledger",
-  DISPOSITIONS: "dispositions",
-  ANNUAL_SUMMARY: "annual-summary",
-  REPURCHASE_REVIEW: "repurchase-review",
+// The server's filename slug and extension for each export, used only as a fallback filename.
+const EXPORT_FILENAMES: Record<TaxReportExportType, { slug: string; extension: "csv" | "pdf" }> = {
+  TRADE_LEDGER: { slug: "trade-ledger", extension: "csv" },
+  DISPOSITIONS: { slug: "dispositions", extension: "csv" },
+  ANNUAL_SUMMARY: { slug: "annual-summary", extension: "csv" },
+  POSITION_SUMMARY: { slug: "position-summary", extension: "csv" },
+  REPURCHASE_REVIEW: { slug: "repurchase-review", extension: "csv" },
+  PDF_REPORT: { slug: "report", extension: "pdf" },
 };
 
 export async function fetchTaxYearOverview() {
@@ -27,13 +30,14 @@ export async function fetchTaxReportSummary(filters: TaxReportFilters) {
 
 export async function downloadTaxReportExport(exportRequest: TaxReportExportRequest) {
   const yearPart = exportRequest.filters?.taxYear ?? "all-years";
+  const { slug, extension } = EXPORT_FILENAMES[exportRequest.reportType];
   return requestBlob("/reports/exports", {
     method: "POST",
     // JSON stays acceptable so error responses keep their message.
-    headers: { Accept: "text/csv, application/json" },
+    headers: { Accept: `${extension === "pdf" ? "application/pdf" : "text/csv"}, application/json` },
     body: JSON.stringify(exportRequest),
     // The API exposes Content-Disposition through CORS, so the server names the file after the
     // filters. This fallback is only for a response that arrives without the header.
-    fallbackFilename: `tradelog-${yearPart}-${EXPORT_FILENAME_SLUGS[exportRequest.reportType]}.csv`,
+    fallbackFilename: `tradelog-${yearPart}-${slug}.${extension}`,
   });
 }

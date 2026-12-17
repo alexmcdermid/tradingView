@@ -332,7 +332,9 @@ export type TaxReportExportType =
   | "TRADE_LEDGER"
   | "DISPOSITIONS"
   | "ANNUAL_SUMMARY"
-  | "REPURCHASE_REVIEW";
+  | "POSITION_SUMMARY"
+  | "REPURCHASE_REVIEW"
+  | "PDF_REPORT";
 
 export interface TaxReportExportRequest {
   reportType: TaxReportExportType;
@@ -355,6 +357,32 @@ export interface SummaryRow {
   netRealizedPnl: number;
 }
 
+export type TaxReportInstrument = "STOCK" | "OPTION_CALL" | "OPTION_PUT";
+
+// Round-up of one symbol, instrument, direction and currency. A long buys at entry and sells at exit,
+// a short sells at entry and buys back at exit, so totalSold on short options is premium collected.
+// Average prices are per share (the quoted option price); averageNetPnlPerUnit is per share or contract.
+export interface PositionSummaryRow {
+  symbol: string;
+  instrument: TaxReportInstrument;
+  direction: TradeDirection;
+  currency: Currency;
+  tradeCount: number;
+  winningTrades: number;
+  losingTrades: number;
+  quantity: number;
+  averageBuyPrice: number;
+  averageSellPrice: number;
+  totalBought: number;
+  totalSold: number;
+  fees: number;
+  marginInterest: number;
+  netRealizedPnl: number;
+  averageNetPnlPerTrade: number;
+  averageNetPnlPerUnit: number;
+  averageDaysHeld: number;
+}
+
 export interface MarginInterestAccrued {
   currency: Currency;
   tradeCount: number;
@@ -374,6 +402,7 @@ export interface TaxReportSummary {
   months: SummaryRow[];
   accounts: SummaryRow[];
   symbols: SummaryRow[];
+  positions: PositionSummaryRow[];
   assetTypes: SummaryRow[];
   taxTreatment: SummaryRow[];
   // Interest accrued during the year by margin trades held in it, whenever they closed.
