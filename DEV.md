@@ -84,11 +84,13 @@ Local header auth is still available only when `VITE_USE_HEADER_AUTH=true`; prod
 
 Keep browser session auth same-site. The intended topology is `https://dev.tradelog.ca` or `https://www.tradelog.ca` calling an API on another `*.tradelog.ca` hostname. If the API moves to a different registrable domain, the backend must use `APP_SESSION_COOKIE_SAME_SITE=none` with `APP_SESSION_COOKIE_SECURE=true`.
 
-## Tax reports (admin preview)
+## Tax reports
 
-`/admin/reports` (`app/routes/reports.tsx`) shows a summary of your own closed trades and downloads accountant exports. Pick a tax year or **All years**, any accounts (including **Unassigned**), any symbols, or leave a filter empty for everything; every filter applies to the summary and to each export. The summary includes a **Positions** round-up per symbol, stock or option type, and side (average buy and sell prices, totals bought and sold, premium collected on short options, average P/L per trade and per share or contract). Exports are raw CSVs (transactions, with expiries and inferred assignments as their own rows, and the trade ledger) and computed reports: an Excel workbook and a PDF, both with a CRA view in CAD next to the tracker's lot view (pooled cost, gains by tax year, superficial losses, option premiums, margin interest). It is admin-only for now (linked from the Admin page, and the API answers `403` to everyone else) so reports can be tested before a paid tax year pass opens them up.
+`/reports` (`app/routes/reports.tsx`) shows summaries and accountant exports of your own closed trades. Pick a tax year, any accounts (including **Unassigned**), any symbols, or leave a filter empty for everything; every filter applies to the summary and to each export. The summary includes a **Positions** round-up per symbol, stock or option type, and side (average buy and sell prices, totals bought and sold, premium collected on short options, average P/L per trade and per share or contract). Exports are raw CSVs (transactions, with expiries and inferred assignments as their own rows, and the trade ledger) and computed reports: an Excel workbook and a PDF, both with a CRA view in CAD next to the tracker's lot view (pooled cost, gains by tax year, superficial losses, option premiums, margin interest). Entry points are the **Tax reports** header button and account menu item on the home page, and a button on the Admin page.
 
-Downloads take their filename from the server's `Content-Disposition` header, which names the year and filters (for example `tradelog-2025-trade-ledger-ibkr-AAPL.csv`). The API exposes that header through CORS; a response without it falls back to `tradelog-<year or all-years>-<report>.csv`. The API contract is in the backend repo at `transaction-api/docs/tax-reports.md`.
+A tax year pass is a one-time Stripe purchase per calendar tax year, with no subscription. A locked year shows an unlock panel that starts checkout through the backend's Stripe Payment Link; the page confirms the purchase on return (`/reports?checkout=success`) and lists past purchases. Admins (`profile.admin`, from the backend's admin email list) read every year without a pass and also get **All years**. When the backend has no Payment Link configured, every year stays locked for non-admins and the page shows "Checkout is not available yet".
+
+Downloads take their filename from the server's `Content-Disposition` header, which names the year and filters (for example `tradelog-2025-trade-ledger-ibkr-AAPL.csv`). The API exposes that header through CORS; a response without it falls back to `tradelog-<year or all-years>-<report>.<csv|pdf>`. The API contract is in the backend repo at `transaction-api/docs/tax-reports.md`; the Stripe setup, the local webhook flow with `stripe listen`, test cards, and a SQL snippet that unlocks a year without Stripe are in `transaction-api/docs/tax-year-pass.md`.
 
 ## SSR Security
 
@@ -107,6 +109,7 @@ app/
 ├── api/              # API client functions and types
 │   ├── client.ts     # Fetch client, session credentials, CSRF handling
 │   ├── auth.ts       # Session login/logout API calls
+│   ├── billing.ts    # Tax year pass purchases and checkout
 │   ├── reports.ts    # Tax report overview, summary and exports
 │   ├── trades.ts     # Trade API calls
 │   ├── users.ts      # User API calls
@@ -123,7 +126,7 @@ app/
 ├── routes/           # Page components
 │   ├── home.tsx      # Main trading journal page
 │   ├── admin.tsx     # Admin panel
-│   ├── reports.tsx   # Admin tax reports (/admin/reports)
+│   ├── reports.tsx   # Tax reports and tax year pass checkout
 │   └── share.tsx     # Shared trade view
 ├── utils/            # Utility functions
 │   └── shareLink.ts

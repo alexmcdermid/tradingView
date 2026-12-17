@@ -303,15 +303,46 @@ export interface ShareLinkResponse {
   createdAt: string;
 }
 
+export type TaxYearPassStatus = "PENDING" | "PROCESSING" | "PAID" | "FAILED" | "REFUNDED";
+
+export interface TaxYearPass {
+  id: string;
+  taxYear: number;
+  status: TaxYearPassStatus;
+  // Minor units and upper-case ISO currency, as charged by Stripe. Null until Stripe reports a charge.
+  amountTotal: number | null;
+  currency: string | null;
+  paidAt: string | null;
+  refundedAt: string | null;
+  createdAt: string;
+}
+
+export interface TaxYearCheckoutResponse {
+  checkoutUrl: string;
+}
+
+export interface TaxYearPrice {
+  amountCents: number;
+  currency: string;
+}
+
 export interface TaxYearOverviewItem {
   taxYear: number;
   closedTradeCount: number;
   // Symbols of the trades closed that year, alphabetical.
   symbols: string[];
+  passStatus: TaxYearPassStatus | null;
+  // True for admins, or with a PAID pass.
+  unlocked: boolean;
+  purchasable: boolean;
 }
 
 export interface TaxYearOverview {
   currentTaxYear: number;
+  checkoutEnabled: boolean;
+  price: TaxYearPrice | null;
+  // Admins read every year and all-years reports without a pass.
+  allYearsUnlocked: boolean;
   years: TaxYearOverviewItem[];
 }
 

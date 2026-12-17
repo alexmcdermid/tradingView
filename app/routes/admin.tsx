@@ -151,7 +151,7 @@ export default function Admin() {
           <Box sx={{ flexGrow: 1 }} />
           <Stack direction="row" spacing={1}>
             {user && (
-              <Button component={RouterLink} to="/admin/reports" variant="contained" size="small">
+              <Button component={RouterLink} to="/reports" variant="contained" size="small">
                 Tax reports
               </Button>
             )}

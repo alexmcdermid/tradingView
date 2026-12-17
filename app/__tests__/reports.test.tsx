@@ -10,11 +10,13 @@ import type {
   TaxReportExportRequest,
   TaxReportFilters,
   TaxReportSummary,
+  TaxYearCheckoutResponse,
   TaxYearOverview,
   TaxYearOverviewItem,
+  TaxYearPass,
   TradingAccount,
 } from "../api/types";
-import Reports, { EXPORT_DISCLOSURE } from "../routes/reports";
+import Reports, { EXPORT_DISCLOSURE, PENDING_CHECKOUT_YEAR_STORAGE_KEY } from "../routes/reports";
 
 type AuthState = {
   user: { sub: string; email?: string } | null;
@@ -43,6 +45,8 @@ const mockFetchTaxReportSummary = vi.fn<(filters: TaxReportFilters) => Promise<T
 const mockDownloadTaxReportExport =
   vi.fn<(exportRequest: TaxReportExportRequest) => Promise<BlobDownload>>();
 const mockListUserAccounts = vi.fn<() => Promise<TradingAccount[]>>();
+const mockFetchTaxYearPasses = vi.fn<() => Promise<TaxYearPass[]>>();
+const mockStartTaxYearCheckout = vi.fn<(taxYear: number) => Promise<TaxYearCheckoutResponse>>();
 
 vi.mock("../api/reports", () => ({
   fetchTaxYearOverview: () => mockFetchTaxYearOverview(),
@@ -55,6 +59,11 @@ vi.mock("../api/users", () => ({
   listUserAccounts: () => mockListUserAccounts(),
 }));
 
+vi.mock("../api/billing", () => ({
+  fetchTaxYearPasses: () => mockFetchTaxYearPasses(),
+  startTaxYearCheckout: (taxYear: number) => mockStartTaxYearCheckout(taxYear),
+}));
+
 const NO_FILTERS: Omit<TaxReportFilters, "taxYear"> = {
   accountIds: [],
   includeUnassigned: false,
@@ -64,19 +73,57 @@ const NO_FILTERS: Omit<TaxReportFilters, "taxYear"> = {
   directions: [],
 };
 
-function yearItem(taxYear: number, closedTradeCount = 0, symbols: string[] = []): TaxYearOverviewItem {
-  return { taxYear, closedTradeCount, symbols };
+function yearItem(taxYear: number, overrides: Partial<TaxYearOverviewItem> = {}): TaxYearOverviewItem {
+  return {
+    taxYear,
+    closedTradeCount: 0,
+    symbols: [],
+    passStatus: null,
+    unlocked: false,
+    purchasable: true,
+    ...overrides,
+  };
 }
 
+// A signed-in user without passes: every year locked and purchasable.
 function buildOverview(overrides: Partial<TaxYearOverview> = {}): TaxYearOverview {
   return {
     currentTaxYear: 2026,
+    checkoutEnabled: true,
+    price: { amountCents: 3900, currency: "CAD" },
+    allYearsUnlocked: false,
     years: [
-      yearItem(2026, 120, ["NVDA", "SHOP"]),
-      yearItem(2025, 412, ["AAPL", "MSFT"]),
+      yearItem(2026, { closedTradeCount: 120, symbols: ["NVDA", "SHOP"] }),
+      yearItem(2025, { closedTradeCount: 412, symbols: ["AAPL", "MSFT"] }),
     ],
     ...overrides,
   };
+}
+
+// An admin reads every year, and all years, without a pass.
+function adminOverview(overrides: Partial<TaxYearOverview> = {}): TaxYearOverview {
+  const overview = buildOverview(overrides);
+  return {
+    ...overview,
+    allYearsUnlocked: true,
+    years: overview.years.map((item) => ({ ...item, unlocked: true })),
+  };
+}
+
+// A buyer whose 2025 pass is PAID.
+function unlockedOverview() {
+  return buildOverview({
+    years: [
+      yearItem(2026, { closedTradeCount: 120, symbols: ["NVDA", "SHOP"] }),
+      yearItem(2025, {
+        closedTradeCount: 412,
+        symbols: ["AAPL", "MSFT"],
+        passStatus: "PAID",
+        unlocked: true,
+        purchasable: false,
+      }),
+    ],
+  });
 }
 
 function summaryRow(overrides: Partial<SummaryRow>): SummaryRow {
@@ -226,16 +273,21 @@ function formatPercent(value: number) {
   );
 }
 
-function renderReports(initialEntry = "/admin/reports") {
+function renderReports(initialEntry = "/reports") {
   const router = createMemoryRouter(
     [
-      { path: "/admin/reports", element: <Reports /> },
-      { path: "/admin", element: <div>Admin page</div> },
+      { path: "/reports", element: <Reports /> },
+      { path: "/", element: <div>Home page</div> },
     ],
     { initialEntries: [initialEntry] }
   );
   render(<RouterProvider router={router} />);
   return router;
+}
+
+function useFakeTimersWithUser() {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  return userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
 }
 
 describe("Reports route", () => {
@@ -245,8 +297,11 @@ describe("Reports route", () => {
     authState.profile = { id: "profile-1", admin: true };
     authState.initializing = false;
     authState.logout = vi.fn();
-    mockFetchTaxYearOverview.mockReset().mockResolvedValue(buildOverview());
+    mockFetchTaxYearOverview.mockReset().mockResolvedValue(adminOverview());
     mockListUserAccounts.mockReset().mockResolvedValue([]);
+    mockFetchTaxYearPasses.mockReset().mockResolvedValue([]);
+    mockStartTaxYearCheckout.mockReset();
+    window.sessionStorage.clear();
     mockFetchTaxReportSummary
       .mockReset()
       .mockImplementation(async (filters) => buildSummary({ taxYear: filters.taxYear ?? null }));
@@ -280,22 +335,35 @@ describe("Reports route", () => {
     renderReports();
 
     expect(screen.getByRole("heading", { name: "Tax reports" })).toBeInTheDocument();
-    expect(screen.getByText("Sign in to view your tax reports.")).toBeInTheDocument();
+    expect(screen.getByText(/one-time payment per tax year, no subscription/i)).toBeInTheDocument();
+    expect(screen.getByText("Sign in to view your tax years, unlock reports, and download exports.")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Sign in" })).toBeInTheDocument();
     expect(mockFetchTaxYearOverview).not.toHaveBeenCalled();
   });
 
-  it("tells signed-in users who are not admins that reports are admin-only, without calling the API", () => {
-    authState.profile = { id: "profile-1", admin: false };
+  it("offers no All years tile and defaults to the newest finished year a pass unlocked", async () => {
+    mockFetchTaxYearOverview.mockResolvedValue(unlockedOverview());
 
     renderReports();
 
-    expect(
-      screen.getByText("Tax reports are in preview and available to admins only for now.")
-    ).toBeInTheDocument();
-    expect(mockFetchTaxYearOverview).not.toHaveBeenCalled();
-    expect(mockListUserAccounts).not.toHaveBeenCalled();
-    expect(mockFetchTaxReportSummary).not.toHaveBeenCalled();
+    const tiles = await screen.findAllByRole("button", { name: /^(All years|20\d\d) / });
+    expect(tiles.map((tile) => tile.textContent)).toEqual([
+      "2026120 closed tradesLocked",
+      "2025412 closed tradesUnlocked",
+    ]);
+    expect(tiles[1]).toHaveAttribute("aria-pressed", "true");
+    expect(screen.queryByText("Admin: all years unlocked")).not.toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "2025 summary" })).toBeInTheDocument();
+    expect(mockFetchTaxReportSummary).toHaveBeenLastCalledWith({ taxYear: 2025, ...NO_FILTERS });
+  });
+
+  it("ignores a requested all-years view for users without admin access", async () => {
+    mockFetchTaxYearOverview.mockResolvedValue(unlockedOverview());
+
+    renderReports("/reports?year=all");
+
+    expect(await screen.findByRole("heading", { name: "2025 summary" })).toBeInTheDocument();
+    expect(mockFetchTaxReportSummary).not.toHaveBeenCalledWith(expect.objectContaining({ taxYear: null }));
   });
 
   it("offers all years and each tax year, defaulting to the newest finished year", async () => {
@@ -304,9 +372,10 @@ describe("Reports route", () => {
     const tiles = await screen.findAllByRole("button", { name: /^(All years|20\d\d) / });
     expect(tiles.map((tile) => tile.textContent)).toEqual([
       "All years532 closed trades",
-      "2026120 closed trades",
-      "2025412 closed trades",
+      "2026120 closed tradesUnlocked",
+      "2025412 closed tradesUnlocked",
     ]);
+    expect(screen.getByText("Admin: all years unlocked")).toBeInTheDocument();
     expect(tiles[2]).toHaveAttribute("aria-pressed", "true");
     expect(await screen.findByRole("heading", { name: "2025 summary" })).toBeInTheDocument();
     expect(mockFetchTaxReportSummary).toHaveBeenLastCalledWith({ taxYear: 2025, ...NO_FILTERS });
@@ -314,7 +383,7 @@ describe("Reports route", () => {
 
   it("falls back to the current year when no finished year has trades", async () => {
     mockFetchTaxYearOverview.mockResolvedValue(
-      buildOverview({ currentTaxYear: 2027, years: [yearItem(2027)] })
+      adminOverview({ currentTaxYear: 2027, years: [yearItem(2027)] })
     );
     mockFetchTaxReportSummary.mockResolvedValue(emptySummary(2027));
 
@@ -349,7 +418,7 @@ describe("Reports route", () => {
   });
 
   it("opens the year named in the URL, including all years", async () => {
-    renderReports("/admin/reports?year=all");
+    renderReports("/reports?year=all");
 
     expect(await screen.findByRole("heading", { name: "All years summary" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /^All years / })).toHaveAttribute("aria-pressed", "true");
@@ -650,7 +719,7 @@ describe("Reports route", () => {
     authState.user = { sub: "user-2", email: "other-admin@example.com" };
     authState.token = "cookie-session";
     authState.profile = { id: "profile-2", admin: true };
-    await act(() => router.navigate("/admin/reports"));
+    await act(() => router.navigate("/reports"));
 
     await screen.findByRole("region", { name: "USD totals" });
     expect(mockFetchTaxReportSummary).toHaveBeenLastCalledWith({ taxYear: 2025, ...NO_FILTERS });
@@ -675,25 +744,25 @@ describe("Reports route", () => {
     authState.user = { sub: "user-2", email: "other-admin@example.com" };
     authState.token = "cookie-session";
     authState.profile = { id: "profile-2", admin: true };
-    await act(() => router.navigate("/admin/reports"));
-    await act(async () => resolveStaleOverview(buildOverview({ years: [yearItem(2019, 9)] })));
+    await act(() => router.navigate("/reports"));
+    await act(async () => resolveStaleOverview(adminOverview({ years: [yearItem(2019, { closedTradeCount: 9 })] })));
 
     expect(screen.getByRole("progressbar", { name: "Loading tax years" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /^2019 / })).not.toBeInTheDocument();
 
-    await act(async () => resolveNewOverview(buildOverview()));
+    await act(async () => resolveNewOverview(adminOverview()));
     expect(await screen.findByRole("button", { name: /^2025 / })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /^2019 / })).not.toBeInTheDocument();
   });
 
   it("defaults to the newest finished year whatever order the years arrive in", async () => {
     mockFetchTaxYearOverview.mockResolvedValue(
-      buildOverview({
+      adminOverview({
         years: [
-          yearItem(2023, 5),
-          yearItem(2026, 120),
-          yearItem(2025, 412),
-          yearItem(2024, 7),
+          yearItem(2023, { closedTradeCount: 5 }),
+          yearItem(2026, { closedTradeCount: 120 }),
+          yearItem(2025, { closedTradeCount: 412 }),
+          yearItem(2024, { closedTradeCount: 7 }),
         ],
       })
     );
@@ -748,12 +817,12 @@ describe("Reports route", () => {
 
     const router = renderReports();
     await user.click(await screen.findByRole("button", { name: "Download CSV: Transactions" }));
-    await act(() => router.navigate("/admin"));
+    await act(() => router.navigate("/"));
     await act(async () =>
       resolveDownload({ blob: new Blob(["x"], { type: "text/csv" }), filename: "tradelog-2025-transactions.csv" })
     );
 
-    expect(screen.getByText("Admin page")).toBeInTheDocument();
+    expect(screen.getByText("Home page")).toBeInTheDocument();
     expect(savedFiles).toEqual([]);
   });
 
@@ -772,5 +841,685 @@ describe("Reports route", () => {
     ).toBeInTheDocument();
     expect(authState.logout).toHaveBeenCalled();
     expect(screen.getByRole("button", { name: "Sign in" })).toBeInTheDocument();
+  });
+  describe("locked year", () => {
+    const originalLocation = Object.getOwnPropertyDescriptor(window, "location");
+    const assign = vi.fn();
+
+    beforeEach(() => {
+      mockFetchTaxYearOverview.mockResolvedValue(buildOverview());
+      assign.mockReset();
+      Object.defineProperty(window, "location", {
+        configurable: true,
+        value: { href: "http://localhost:3000/reports", origin: "http://localhost:3000", assign },
+      });
+    });
+
+    afterEach(() => {
+      if (originalLocation) {
+        Object.defineProperty(window, "location", originalLocation);
+      }
+    });
+
+    it("shows the price and what is included, then opens the https Payment Link", async () => {
+      const checkoutUrl = "https://buy.stripe.com/test_abc?client_reference_id=pass-1";
+      mockStartTaxYearCheckout.mockResolvedValue({ checkoutUrl });
+
+      renderReports("/reports?year=2025");
+
+      const unlockButton = await screen.findByRole("button", { name: "Unlock 2025" });
+      const price = new Intl.NumberFormat(undefined, { style: "currency", currency: "CAD" }).format(39);
+      expect(screen.getByText(price)).toBeInTheDocument();
+      expect(screen.getByText("412 closed trades recorded in 2025.")).toBeInTheDocument();
+      expect(screen.getByText("Summary in the app, filtered by account and symbol")).toBeInTheDocument();
+      expect(screen.getByText("PDF report")).toBeInTheDocument();
+      expect(screen.getByText("Excel workbook")).toBeInTheDocument();
+      expect(screen.getByText("Transactions CSV")).toBeInTheDocument();
+      expect(screen.getByText("Trade ledger CSV")).toBeInTheDocument();
+      expect(screen.getByText(EXPORT_DISCLOSURE)).toBeInTheDocument();
+      expect(screen.getByRole("link", { name: "Terms of Service" })).toHaveAttribute(
+        "href",
+        "/terms-of-service"
+      );
+
+      await userEvent.click(unlockButton);
+
+      await waitFor(() => expect(assign).toHaveBeenCalledWith(checkoutUrl));
+      expect(mockStartTaxYearCheckout).toHaveBeenCalledWith(2025);
+      expect(window.sessionStorage.getItem(PENDING_CHECKOUT_YEAR_STORAGE_KEY)).toBe("2025");
+      expect(mockFetchTaxReportSummary).not.toHaveBeenCalled();
+    });
+
+    it("locks every year and unlock button while checkout is starting", async () => {
+      let resolveCheckout: (response: TaxYearCheckoutResponse) => void = () => {};
+      mockStartTaxYearCheckout.mockImplementation(
+        () => new Promise<TaxYearCheckoutResponse>((resolve) => (resolveCheckout = resolve))
+      );
+      const user = userEvent.setup({ pointerEventsCheck: 0 });
+
+      renderReports("/reports?year=2025");
+      await user.click(await screen.findByRole("button", { name: "Unlock 2025" }));
+
+      const tile2026 = screen.getByRole("button", { name: /^2026 / });
+      expect(tile2026).toBeDisabled();
+      expect(screen.getByRole("button", { name: /^2025 / })).toBeDisabled();
+      expect(screen.getByRole("button", { name: "Unlock 2025" })).toBeDisabled();
+      await user.click(tile2026);
+      expect(screen.getByRole("region", { name: "Unlock 2025" })).toBeInTheDocument();
+      expect(mockStartTaxYearCheckout).toHaveBeenCalledTimes(1);
+
+      const checkoutUrl = "https://buy.stripe.com/test_abc?client_reference_id=pass-2025";
+      await act(async () => resolveCheckout({ checkoutUrl }));
+
+      expect(assign).toHaveBeenCalledWith(checkoutUrl);
+      expect(window.sessionStorage.getItem(PENDING_CHECKOUT_YEAR_STORAGE_KEY)).toBe("2025");
+    });
+
+    it("stays on the app when the user leaves while checkout is starting", async () => {
+      let resolveCheckout: (response: TaxYearCheckoutResponse) => void = () => {};
+      mockStartTaxYearCheckout.mockImplementation(
+        () => new Promise<TaxYearCheckoutResponse>((resolve) => (resolveCheckout = resolve))
+      );
+      const user = userEvent.setup();
+
+      renderReports("/reports?year=2025");
+      await user.click(await screen.findByRole("button", { name: "Unlock 2025" }));
+      await user.click(screen.getByRole("link", { name: "Back to app" }));
+      expect(await screen.findByText("Home page")).toBeInTheDocument();
+
+      await act(async () => resolveCheckout({ checkoutUrl: "https://buy.stripe.com/test_abc" }));
+
+      expect(assign).not.toHaveBeenCalled();
+      expect(window.sessionStorage.getItem(PENDING_CHECKOUT_YEAR_STORAGE_KEY)).toBeNull();
+    });
+
+    it("lets the user start again when the Stripe page never loads", async () => {
+      const user = useFakeTimersWithUser();
+      mockStartTaxYearCheckout.mockResolvedValue({ checkoutUrl: "https://buy.stripe.com/test_abc" });
+
+      renderReports("/reports?year=2025");
+      await user.click(await screen.findByRole("button", { name: "Unlock 2025" }));
+      await waitFor(() => expect(assign).toHaveBeenCalledTimes(1));
+      expect(screen.getByRole("button", { name: "Unlock 2025" })).toBeDisabled();
+
+      await act(() => vi.advanceTimersByTimeAsync(10_000));
+
+      expect(screen.getByRole("button", { name: "Unlock 2025" })).toBeEnabled();
+      expect(screen.getByRole("button", { name: /^2026 / })).toBeEnabled();
+    });
+
+    it("resets checkout on a back navigation from Stripe without a stale recovery timer", async () => {
+      const user = useFakeTimersWithUser();
+      mockStartTaxYearCheckout
+        .mockResolvedValueOnce({ checkoutUrl: "https://buy.stripe.com/test_abc" })
+        .mockImplementationOnce(() => new Promise<TaxYearCheckoutResponse>(() => {}));
+
+      renderReports("/reports?year=2025");
+      await user.click(await screen.findByRole("button", { name: "Unlock 2025" }));
+      await waitFor(() => expect(assign).toHaveBeenCalledTimes(1));
+      await act(() => vi.advanceTimersByTimeAsync(2_000));
+
+      act(() => {
+        window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+      });
+      const unlockButton = screen.getByRole("button", { name: "Unlock 2025" });
+      expect(unlockButton).toBeEnabled();
+      await user.click(unlockButton);
+      expect(unlockButton).toBeDisabled();
+
+      await act(() => vi.advanceTimersByTimeAsync(9_000));
+
+      expect(unlockButton).toBeDisabled();
+      expect(mockStartTaxYearCheckout).toHaveBeenCalledTimes(2);
+    });
+
+    it("omits the price when none is configured", async () => {
+      mockFetchTaxYearOverview.mockResolvedValue(buildOverview({ price: null }));
+
+      renderReports("/reports?year=2025");
+
+      expect(await screen.findByRole("button", { name: "Unlock 2025" })).toBeEnabled();
+      expect(screen.queryByText(/39/)).not.toBeInTheDocument();
+      expect(screen.getByText(/one-time payment for the 2025 tax year pass/i)).toBeInTheDocument();
+    });
+
+    it.each(["javascript:alert(1)", "http://buy.stripe.com/test_abc"])(
+      "refuses to open a non-https checkout URL (%s)",
+      async (checkoutUrl) => {
+        mockStartTaxYearCheckout.mockResolvedValue({ checkoutUrl });
+
+        renderReports("/reports?year=2025");
+        const unlockButton = await screen.findByRole("button", { name: "Unlock 2025" });
+        await userEvent.click(unlockButton);
+
+        expect(await screen.findByText("Checkout link is invalid. Try again later.")).toBeInTheDocument();
+        expect(assign).not.toHaveBeenCalled();
+        expect(window.sessionStorage.getItem(PENDING_CHECKOUT_YEAR_STORAGE_KEY)).toBeNull();
+        expect(unlockButton).toBeEnabled();
+      }
+    );
+
+    it("shows checkout conflicts next to the unlock button and refreshes the overview", async () => {
+      mockStartTaxYearCheckout.mockRejectedValue(
+        new ApiError("A payment for tax year 2025 is still processing", 409)
+      );
+
+      renderReports("/reports?year=2025");
+      await userEvent.click(await screen.findByRole("button", { name: "Unlock 2025" }));
+
+      const panel = screen.getByRole("region", { name: "Unlock 2025" });
+      expect(
+        await within(panel).findByText("A payment for tax year 2025 is still processing")
+      ).toBeInTheDocument();
+      await waitFor(() => expect(mockFetchTaxYearOverview).toHaveBeenCalledTimes(2));
+      await waitFor(() => expect(mockFetchTaxYearPasses).toHaveBeenCalledTimes(2));
+      expect(assign).not.toHaveBeenCalled();
+    });
+
+    it("disables the unlock button when checkout is not configured", async () => {
+      mockFetchTaxYearOverview.mockResolvedValue(
+        buildOverview({
+          checkoutEnabled: false,
+          years: [
+            yearItem(2026, { purchasable: false }),
+            yearItem(2025, { closedTradeCount: 412, purchasable: false }),
+          ],
+        })
+      );
+
+      renderReports("/reports?year=2025");
+
+      expect(await screen.findByRole("button", { name: "Unlock 2025" })).toBeDisabled();
+      expect(screen.getByText("Checkout is not available yet.")).toBeInTheDocument();
+    });
+
+    it("disables the unlock button for a year that is not purchasable", async () => {
+      mockFetchTaxYearOverview.mockResolvedValue(
+        buildOverview({
+          years: [yearItem(2026), yearItem(1999, { closedTradeCount: 1, purchasable: false })],
+        })
+      );
+
+      renderReports("/reports?year=1999");
+
+      expect(await screen.findByRole("button", { name: "Unlock 1999" })).toBeDisabled();
+      expect(screen.getByText("This tax year can't be unlocked.")).toBeInTheDocument();
+      expect(screen.queryByText("Checkout is not available yet.")).not.toBeInTheDocument();
+    });
+
+    it("says when a year that hasn't started can be unlocked", async () => {
+      // A trade logged with a future close date lists its year before the year starts.
+      mockFetchTaxYearOverview.mockResolvedValue(
+        buildOverview({
+          currentTaxYear: 2026,
+          years: [yearItem(2027, { closedTradeCount: 1, purchasable: false }), yearItem(2026)],
+        })
+      );
+
+      renderReports("/reports?year=2027");
+
+      expect(await screen.findByRole("button", { name: "Unlock 2027" })).toBeDisabled();
+      expect(
+        screen.getByText("The 2027 tax year hasn't started yet. You can unlock it from January 1, 2027.")
+      ).toBeInTheDocument();
+      expect(screen.queryByText("This tax year can't be unlocked.")).not.toBeInTheDocument();
+    });
+
+    it("explains a payment that is still processing", async () => {
+      mockFetchTaxYearOverview.mockResolvedValue(
+        buildOverview({
+          years: [
+            yearItem(2026),
+            yearItem(2025, { closedTradeCount: 412, passStatus: "PROCESSING", purchasable: false }),
+          ],
+        })
+      );
+
+      renderReports("/reports?year=2025");
+
+      expect(
+        await screen.findByText("Payment processing — reports unlock when your payment clears.")
+      ).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Unlock 2025" })).toBeDisabled();
+      expect(screen.getByRole("button", { name: /^2025 / })).toHaveTextContent("Processing");
+    });
+
+    it("offers a retry after a failed payment and warns before paying again", async () => {
+      mockFetchTaxYearOverview.mockResolvedValue(
+        buildOverview({
+          years: [yearItem(2026), yearItem(2025, { closedTradeCount: 412, passStatus: "FAILED" })],
+        })
+      );
+
+      renderReports("/reports?year=2025");
+
+      expect(
+        await screen.findByText("Your last payment for 2025 did not go through. You can try again.")
+      ).toBeInTheDocument();
+      expect(
+        screen.getByText("Already paid? Confirmation can take a minute, so refresh before paying again.")
+      ).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Unlock 2025" })).toBeEnabled();
+    });
+  });
+
+  describe("a year a pass unlocked", () => {
+    beforeEach(() => {
+      mockFetchTaxYearOverview.mockResolvedValue(unlockedOverview());
+    });
+
+    it("refetches the overview and passes and shows the unlock panel when an export returns 403", async () => {
+      const paidPass: TaxYearPass = {
+        id: "pass-2025",
+        taxYear: 2025,
+        status: "PAID",
+        amountTotal: 3900,
+        currency: "CAD",
+        paidAt: "2026-02-03T18:22:11Z",
+        refundedAt: null,
+        createdAt: "2026-02-03T18:20:40Z",
+      };
+      let overview = unlockedOverview();
+      let passes = [paidPass];
+      mockFetchTaxYearOverview.mockImplementation(async () => overview);
+      mockFetchTaxYearPasses.mockImplementation(async () => passes);
+      mockDownloadTaxReportExport.mockImplementation(async () => {
+        overview = buildOverview({
+          years: [
+            yearItem(2026, { closedTradeCount: 120 }),
+            yearItem(2025, { closedTradeCount: 412, passStatus: "REFUNDED" }),
+          ],
+        });
+        passes = [{ ...paidPass, status: "REFUNDED", refundedAt: "2026-03-01T12:00:00Z" }];
+        throw new ApiError("Tax year pass required for 2025", 403);
+      });
+
+      renderReports();
+      const history = await screen.findByRole("table", { name: "Purchase history" });
+      const passRow = () => within(history).getAllByRole("row")[1];
+      expect(passRow()).toHaveTextContent("Paid");
+      await userEvent.click(await screen.findByRole("button", { name: "Download CSV: Trade ledger" }));
+
+      expect(await screen.findByRole("button", { name: "Unlock 2025" })).toBeEnabled();
+      expect(screen.getByText("Your 2025 tax year pass was refunded.")).toBeInTheDocument();
+      expect(screen.queryByRole("region", { name: "USD totals" })).not.toBeInTheDocument();
+      expect(screen.queryByText("Tax year pass required for 2025")).not.toBeInTheDocument();
+      await waitFor(() => expect(passRow()).toHaveTextContent("Refunded"));
+      expect(mockFetchTaxYearOverview).toHaveBeenCalledTimes(2);
+      expect(mockFetchTaxYearPasses).toHaveBeenCalledTimes(2);
+    });
+
+    it("keeps a 403 message when the overview can't be refetched", async () => {
+      mockFetchTaxYearOverview
+        .mockResolvedValueOnce(unlockedOverview())
+        .mockRejectedValue(new ApiError("Service unavailable", 503));
+      mockFetchTaxReportSummary.mockRejectedValue(new ApiError("Account access denied", 403));
+
+      renderReports();
+
+      const summarySection = await screen.findByRole("region", { name: "2025 summary" });
+      expect(await within(summarySection).findByText("Account access denied")).toBeInTheDocument();
+      expect(mockFetchTaxYearOverview).toHaveBeenCalledTimes(2);
+    });
+
+  });
+
+  describe("purchase history", () => {
+    beforeEach(() => {
+      mockFetchTaxYearOverview.mockResolvedValue(buildOverview());
+    });
+
+    const historyPass = (overrides: Partial<TaxYearPass> & Pick<TaxYearPass, "id">): TaxYearPass => ({
+      taxYear: 2025,
+      status: "PAID",
+      amountTotal: 3900,
+      currency: "CAD",
+      paidAt: "2026-02-03T18:22:11Z",
+      refundedAt: null,
+      createdAt: "2026-02-03T18:20:40Z",
+      ...overrides,
+    });
+    const abandonedCheckout = historyPass({
+      id: "pass-pending",
+      taxYear: 2026,
+      status: "PENDING",
+      amountTotal: null,
+      currency: null,
+      paidAt: null,
+      createdAt: "2026-03-01T10:00:00Z",
+    });
+
+    it("lists every pass except abandoned checkouts", async () => {
+      mockFetchTaxYearPasses.mockResolvedValue([
+        abandonedCheckout,
+        historyPass({ id: "pass-paid" }),
+        historyPass({ id: "pass-processing", taxYear: 2024, status: "PROCESSING", paidAt: null }),
+        historyPass({
+          id: "pass-refunded",
+          taxYear: 2023,
+          status: "REFUNDED",
+          refundedAt: "2026-02-10T09:00:00Z",
+        }),
+        historyPass({
+          id: "pass-failed",
+          taxYear: 2022,
+          status: "FAILED",
+          amountTotal: null,
+          currency: null,
+          paidAt: null,
+        }),
+      ]);
+
+      renderReports();
+
+      const history = await screen.findByRole("table", { name: "Purchase history" });
+      const [, paidRow, processingRow, refundedRow, failedRow, ...otherRows] =
+        within(history).getAllByRole("row");
+      expect(otherRows).toHaveLength(0);
+      expect(within(history).queryByText("Pending")).not.toBeInTheDocument();
+      expect(within(history).queryByText("2026")).not.toBeInTheDocument();
+      expect(paidRow).toHaveTextContent("2025");
+      expect(paidRow).toHaveTextContent("Paid");
+      expect(paidRow).toHaveTextContent(
+        new Intl.NumberFormat(undefined, { style: "currency", currency: "CAD" }).format(39)
+      );
+      expect(paidRow).toHaveTextContent(
+        new Date("2026-02-03T18:22:11Z").toLocaleDateString(undefined, {
+          year: "numeric",
+          month: "short",
+          day: "numeric",
+        })
+      );
+      expect(processingRow).toHaveTextContent("2024");
+      expect(processingRow).toHaveTextContent("Processing");
+      expect(within(processingRow).getAllByText("—")).toHaveLength(1);
+      expect(refundedRow).toHaveTextContent("2023");
+      expect(refundedRow).toHaveTextContent("Refunded");
+      expect(failedRow).toHaveTextContent("2022");
+      expect(failedRow).toHaveTextContent("Failed");
+      expect(within(failedRow).getAllByText("—")).toHaveLength(2);
+    });
+
+    it.each<[string, TaxYearPass[]]>([
+      ["only abandoned checkouts remain", [abandonedCheckout]],
+      ["there are no passes", []],
+    ])("is hidden when %s", async (_, loadedPasses) => {
+      let resolvePasses: (passes: TaxYearPass[]) => void = () => {};
+      mockFetchTaxYearPasses.mockImplementation(
+        () => new Promise<TaxYearPass[]>((resolve) => (resolvePasses = resolve))
+      );
+
+      renderReports();
+      await screen.findByRole("heading", { name: /^Unlock 20\d\d$/ });
+      await act(async () => resolvePasses(loadedPasses));
+
+      expect(screen.queryByRole("region", { name: "Purchase history" })).not.toBeInTheDocument();
+    });
+  });
+
+  describe("checkout return", () => {
+    const pendingOverview = () =>
+      buildOverview({
+        years: [
+          yearItem(2026, { closedTradeCount: 120 }),
+          yearItem(2025, { closedTradeCount: 412, passStatus: "PENDING" }),
+        ],
+      });
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+
+    it("polls until the pending year is PAID, then selects it and cleans up", async () => {
+      window.sessionStorage.setItem(PENDING_CHECKOUT_YEAR_STORAGE_KEY, "2025");
+      let paid = false;
+      mockFetchTaxYearOverview.mockImplementation(async () =>
+        paid ? unlockedOverview() : pendingOverview()
+      );
+
+      const router = renderReports("/reports?checkout=success&session_id=cs_test_123");
+      await act(() => vi.advanceTimersByTimeAsync(0));
+
+      expect(screen.getByText(/payment received — confirming your tax year pass/i)).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Unlock 2025" })).toBeDisabled();
+      expect(screen.getByRole("button", { name: /^2025 / })).toHaveAttribute("aria-pressed", "true");
+
+      await act(() => vi.advanceTimersByTimeAsync(2_000));
+      expect(screen.getByText(/payment received — confirming/i)).toBeInTheDocument();
+      expect(router.state.location.search).toBe("?checkout=success&session_id=cs_test_123");
+
+      paid = true;
+      await act(() => vi.advanceTimersByTimeAsync(2_000));
+
+      expect(
+        screen.getByText("Your 2025 tax year pass is active. Reports and exports are unlocked.")
+      ).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /^2025 / })).toHaveAttribute("aria-pressed", "true");
+      expect(router.state.location.search).toBe("?year=2025");
+      expect(window.sessionStorage.getItem(PENDING_CHECKOUT_YEAR_STORAGE_KEY)).toBeNull();
+      expect(mockFetchTaxReportSummary).toHaveBeenCalledWith({ taxYear: 2025, ...NO_FILTERS });
+
+      const callsAfterPaid = mockFetchTaxYearOverview.mock.calls.length;
+      await act(() => vi.advanceTimersByTimeAsync(10_000));
+      expect(mockFetchTaxYearOverview).toHaveBeenCalledTimes(callsAfterPaid);
+    });
+
+    describe("without the stored pending year", () => {
+      const returnedAt = new Date("2026-02-01T18:00:00Z");
+      const buildPass = (overrides: Partial<TaxYearPass>): TaxYearPass => ({
+        id: "pass-2025",
+        taxYear: 2025,
+        status: "PENDING",
+        amountTotal: null,
+        currency: null,
+        paidAt: null,
+        refundedAt: null,
+        createdAt: "2026-01-10T12:00:00Z",
+        ...overrides,
+      });
+      // Checkout reused the older 2025 pass, so the abandoned 2026 attempt has the newer createdAt.
+      const abandoned2026Pass = buildPass({
+        id: "pass-2026",
+        taxYear: 2026,
+        createdAt: "2026-01-20T12:00:00Z",
+      });
+      const paid2025Pass = buildPass({
+        status: "PAID",
+        amountTotal: 3900,
+        currency: "CAD",
+        paidAt: "2026-02-01T17:59:58Z",
+      });
+      const bothPendingOverview = () =>
+        buildOverview({
+          years: [
+            yearItem(2026, { closedTradeCount: 120, passStatus: "PENDING" }),
+            yearItem(2025, { closedTradeCount: 412, passStatus: "PENDING" }),
+          ],
+        });
+      const paid2025Overview = () =>
+        buildOverview({
+          years: [
+            yearItem(2026, { closedTradeCount: 120, passStatus: "PENDING" }),
+            yearItem(2025, {
+              closedTradeCount: 412,
+              passStatus: "PAID",
+              unlocked: true,
+              purchasable: false,
+            }),
+          ],
+        });
+
+      beforeEach(() => {
+        vi.setSystemTime(returnedAt);
+      });
+
+      it("confirms the pass Stripe just marked PAID instead of the newest unsettled pass", async () => {
+        mockFetchTaxYearPasses.mockResolvedValue([abandoned2026Pass, paid2025Pass]);
+        mockFetchTaxYearOverview.mockResolvedValue(paid2025Overview());
+
+        const router = renderReports("/reports?checkout=success&session_id=cs_test_123");
+        await act(() => vi.advanceTimersByTimeAsync(0));
+
+        expect(
+          screen.getByText("Your 2025 tax year pass is active. Reports and exports are unlocked.")
+        ).toBeInTheDocument();
+        expect(screen.getByRole("button", { name: /^2025 / })).toHaveAttribute("aria-pressed", "true");
+        expect(router.state.location.search).toBe("?year=2025");
+      });
+
+      it("waits for a pass to be paid instead of guessing between unsettled years", async () => {
+        let paid = false;
+        mockFetchTaxYearPasses.mockImplementation(async () => [
+          abandoned2026Pass,
+          paid ? { ...paid2025Pass, paidAt: new Date().toISOString() } : buildPass({}),
+        ]);
+        mockFetchTaxYearOverview.mockImplementation(async () =>
+          paid ? paid2025Overview() : bothPendingOverview()
+        );
+
+        const router = renderReports("/reports?checkout=success&session_id=cs_test_123");
+        await act(() => vi.advanceTimersByTimeAsync(4_000));
+
+        expect(screen.getByText(/payment received — confirming/i)).toBeInTheDocument();
+        expect(screen.queryByText("Confirming your payment…")).not.toBeInTheDocument();
+        expect(router.state.location.search).toBe("?checkout=success&session_id=cs_test_123");
+
+        paid = true;
+        await act(() => vi.advanceTimersByTimeAsync(2_000));
+
+        expect(
+          screen.getByText("Your 2025 tax year pass is active. Reports and exports are unlocked.")
+        ).toBeInTheDocument();
+        expect(router.state.location.search).toBe("?year=2025");
+      });
+
+      it("ignores a pass paid long ago and gives up without picking a year", async () => {
+        mockFetchTaxYearPasses.mockResolvedValue([
+          abandoned2026Pass,
+          { ...paid2025Pass, paidAt: "2026-01-15T09:00:00Z" },
+        ]);
+        mockFetchTaxYearOverview.mockResolvedValue(paid2025Overview());
+
+        const router = renderReports("/reports?checkout=success&session_id=cs_test_123");
+        await act(() => vi.advanceTimersByTimeAsync(0));
+        expect(screen.getByText(/payment received — confirming/i)).toBeInTheDocument();
+        expect(screen.queryByText("Confirming your payment…")).not.toBeInTheDocument();
+
+        await act(() => vi.advanceTimersByTimeAsync(60_000));
+
+        expect(screen.getByText("Still confirming — refresh in a minute.")).toBeInTheDocument();
+        expect(screen.queryByText(/tax year pass is active/i)).not.toBeInTheDocument();
+        expect(router.state.location.search).toBe("");
+      });
+
+      it("keeps confirming when the passes request fails", async () => {
+        let passesAvailable = false;
+        mockFetchTaxYearPasses.mockImplementation(async () => {
+          if (!passesAvailable) {
+            throw new ApiError("Service unavailable", 503);
+          }
+          return [paid2025Pass];
+        });
+        mockFetchTaxYearOverview.mockResolvedValue(paid2025Overview());
+
+        const router = renderReports("/reports?checkout=success&session_id=cs_test_123");
+        await act(() => vi.advanceTimersByTimeAsync(0));
+
+        expect(screen.getByText(/payment received — confirming/i)).toBeInTheDocument();
+        expect(router.state.location.search).toBe("?checkout=success&session_id=cs_test_123");
+
+        passesAvailable = true;
+        await act(() => vi.advanceTimersByTimeAsync(2_000));
+
+        expect(
+          screen.getByText("Your 2025 tax year pass is active. Reports and exports are unlocked.")
+        ).toBeInTheDocument();
+        expect(router.state.location.search).toBe("?year=2025");
+      });
+    });
+
+    it("stops polling on PROCESSING and shows the processing alert", async () => {
+      window.sessionStorage.setItem(PENDING_CHECKOUT_YEAR_STORAGE_KEY, "2025");
+      mockFetchTaxYearOverview.mockResolvedValue(
+        buildOverview({
+          years: [
+            yearItem(2026),
+            yearItem(2025, { closedTradeCount: 412, passStatus: "PROCESSING", purchasable: false }),
+          ],
+        })
+      );
+
+      const router = renderReports("/reports?checkout=success&session_id=cs_test_123");
+      await act(() => vi.advanceTimersByTimeAsync(0));
+
+      expect(
+        screen.getByText("Payment processing — reports unlock when your payment clears.")
+      ).toBeInTheDocument();
+      expect(screen.queryByText(/confirming your tax year pass/i)).not.toBeInTheDocument();
+      expect(router.state.location.search).toBe("?year=2025");
+      const callsAfterProcessing = mockFetchTaxYearOverview.mock.calls.length;
+      await act(() => vi.advanceTimersByTimeAsync(10_000));
+      expect(mockFetchTaxYearOverview).toHaveBeenCalledTimes(callsAfterProcessing);
+    });
+
+    it("gives up after about a minute with a refresh hint that reopens the year", async () => {
+      window.sessionStorage.setItem(PENDING_CHECKOUT_YEAR_STORAGE_KEY, "2025");
+      mockFetchTaxYearOverview.mockImplementation(async () => pendingOverview());
+
+      const router = renderReports("/reports?checkout=success&session_id=cs_test_123");
+      await act(() => vi.advanceTimersByTimeAsync(60_000));
+
+      expect(screen.getByText("Still confirming — refresh in a minute.")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Unlock 2025" })).toBeEnabled();
+      expect(router.state.location.search).toBe("?year=2025");
+      expect(window.sessionStorage.getItem(PENDING_CHECKOUT_YEAR_STORAGE_KEY)).toBeNull();
+      expect(mockFetchTaxYearPasses).toHaveBeenCalledTimes(2);
+
+      cleanup();
+      renderReports(`/reports${router.state.location.search}`);
+      await act(() => vi.advanceTimersByTimeAsync(0));
+
+      expect(screen.getByRole("button", { name: /^2025 / })).toHaveAttribute("aria-pressed", "true");
+      expect(
+        screen.getByText("Already paid? Confirmation can take a minute, so refresh before paying again.")
+      ).toBeInTheDocument();
+    });
+
+    it("doesn't call a retried FAILED payment failed while it is unconfirmed", async () => {
+      window.sessionStorage.setItem(PENDING_CHECKOUT_YEAR_STORAGE_KEY, "2025");
+      mockFetchTaxYearOverview.mockResolvedValue(
+        buildOverview({
+          years: [
+            yearItem(2026, { closedTradeCount: 120 }),
+            yearItem(2025, { closedTradeCount: 412, passStatus: "FAILED" }),
+          ],
+        })
+      );
+
+      renderReports("/reports?checkout=success&session_id=cs_test_123");
+      await act(() => vi.advanceTimersByTimeAsync(0));
+
+      expect(screen.getByText(/payment received — confirming/i)).toBeInTheDocument();
+      expect(screen.queryByText(/did not go through/)).not.toBeInTheDocument();
+
+      await act(() => vi.advanceTimersByTimeAsync(60_000));
+
+      expect(screen.getByText("Still confirming — refresh in a minute.")).toBeInTheDocument();
+      expect(screen.queryByText(/did not go through/)).not.toBeInTheDocument();
+      expect(
+        screen.getByText("Already paid? Confirmation can take a minute, so refresh before paying again.")
+      ).toBeInTheDocument();
+    });
+
+    it("ignores unknown checkout values", async () => {
+      window.sessionStorage.setItem(PENDING_CHECKOUT_YEAR_STORAGE_KEY, "2025");
+
+      const router = renderReports("/reports?checkout=cancelled");
+      await act(() => vi.advanceTimersByTimeAsync(0));
+
+      expect(screen.queryByText(/confirming your tax year pass/i)).not.toBeInTheDocument();
+      expect(router.state.location.search).toBe("?checkout=cancelled");
+      expect(mockFetchTaxYearOverview).toHaveBeenCalledTimes(1);
+    });
   });
 });

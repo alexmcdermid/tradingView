@@ -1,5 +1,9 @@
 import ArrowBackIcon from "@mui/icons-material/ArrowBack";
+import CheckIcon from "@mui/icons-material/Check";
 import DownloadIcon from "@mui/icons-material/Download";
+import HourglassTopIcon from "@mui/icons-material/HourglassTop";
+import LockOpenIcon from "@mui/icons-material/LockOpen";
+import LockOutlinedIcon from "@mui/icons-material/LockOutlined";
 import {
   Alert,
   Autocomplete,
@@ -12,6 +16,10 @@ import {
   Divider,
   FormControlLabel,
   LinearProgress,
+  Link,
+  List,
+  ListItem,
+  ListItemIcon,
   ListItemText,
   MenuItem,
   Paper,
@@ -28,7 +36,8 @@ import {
   Typography,
 } from "@mui/material";
 import { useCallback, useEffect, useMemo, useRef, useState, type Key, type ReactNode } from "react";
-import { Link as RouterLink, useSearchParams } from "react-router";
+import { Link as RouterLink, useNavigate, useSearchParams } from "react-router";
+import { fetchTaxYearPasses, startTaxYearCheckout } from "../api/billing";
 import { ApiError } from "../api/client";
 import {
   downloadTaxReportExport,
@@ -46,6 +55,9 @@ import type {
   TaxReportInstrument,
   TaxReportSummary,
   TaxYearOverview,
+  TaxYearOverviewItem,
+  TaxYearPass,
+  TaxYearPassStatus,
   TradeDirection,
   TradingAccount,
 } from "../api/types";
@@ -58,6 +70,14 @@ export const EXPORT_DISCLOSURE =
 
 export const ALL_YEARS = "all";
 export const UNASSIGNED_ACCOUNT = "__UNASSIGNED__";
+export const PENDING_CHECKOUT_YEAR_STORAGE_KEY = "tradelog:pending-tax-year-checkout";
+
+const CHECKOUT_POLL_INTERVAL_MS = 2_000;
+const CHECKOUT_POLL_MAX_ATTEMPTS = 30;
+// A navigation to Stripe that the user stops (Esc) never unloads the page, so let them start again.
+const CHECKOUT_REDIRECT_RECOVERY_MS = 10_000;
+// paidAt is server time, so the window also absorbs a skewed device clock in either direction.
+const RECENT_PAYMENT_WINDOW_MS = 5 * 60_000;
 
 // Safari can cancel a download whose object URL is revoked in the same task as the click.
 const OBJECT_URL_REVOKE_DELAY_MS = 10_000;
@@ -67,6 +87,29 @@ const COMPACT_TABLE_SX = { "& .MuiTableCell-root": { px: { xs: 1, sm: 2 } } };
 
 type YearSelection = number | typeof ALL_YEARS;
 type SelectOption<T extends string> = { value: T; label: string };
+
+// A checkout the user abandoned stays PENDING, so it is not a purchase.
+type PurchaseHistoryStatus = Exclude<TaxYearPassStatus, "PENDING">;
+type PurchaseHistoryPass = TaxYearPass & { status: PurchaseHistoryStatus };
+
+const PASS_STATUS_LABELS: Record<PurchaseHistoryStatus, string> = {
+  PROCESSING: "Processing",
+  PAID: "Paid",
+  FAILED: "Failed",
+  REFUNDED: "Refunded",
+};
+
+const PASS_STATUS_COLORS: Record<PurchaseHistoryStatus, "info" | "success" | "error" | "warning"> = {
+  PROCESSING: "info",
+  PAID: "success",
+  FAILED: "error",
+  REFUNDED: "warning",
+};
+
+type CheckoutReturn =
+  | { phase: "confirming"; taxYear: number | null }
+  | { phase: "paid"; taxYear: number }
+  | { phase: "timeout" };
 
 const ASSET_TYPE_OPTIONS: SelectOption<AssetType>[] = [
   { value: "STOCK", label: "Stocks" },
@@ -131,12 +174,70 @@ const TAX_REPORT_EXPORTS: {
 
 export function meta({}: Route.MetaArgs) {
   return [
-    { title: "Tax reports | Admin" },
+    { title: "Tax reports | tradelog" },
     {
       name: "description",
-      content: "Summaries and accountant exports by tax year, account and symbol.",
+      content:
+        "Summaries and accountant exports by tax year, account and symbol, unlocked with a one-time tax year pass.",
     },
   ];
+}
+
+function parseTaxYear(value: string | null) {
+  return value && /^\d{4}$/.test(value) ? Number(value) : null;
+}
+
+function readPendingCheckoutYear() {
+  try {
+    return parseTaxYear(window.sessionStorage.getItem(PENDING_CHECKOUT_YEAR_STORAGE_KEY));
+  } catch {
+    return null;
+  }
+}
+
+function writePendingCheckoutYear(taxYear: number) {
+  try {
+    window.sessionStorage.setItem(PENDING_CHECKOUT_YEAR_STORAGE_KEY, String(taxYear));
+  } catch {
+    // Without storage the return flow waits for a recently paid pass instead.
+  }
+}
+
+function clearPendingCheckoutYear() {
+  try {
+    window.sessionStorage.removeItem(PENDING_CHECKOUT_YEAR_STORAGE_KEY);
+  } catch {
+    // Nothing was stored when storage is unavailable.
+  }
+}
+
+// Checkout reuses an older PENDING or FAILED pass for the year, so createdAt can't tell which pass
+// was just bought. A pass Stripe marked PAID moments ago can.
+function recentlyPaidPassYear(passes: TaxYearPass[], now: number) {
+  const recentlyPaid = passes
+    .filter(
+      (pass): pass is TaxYearPass & { paidAt: string } =>
+        pass.status === "PAID" &&
+        pass.paidAt !== null &&
+        Math.abs(now - Date.parse(pass.paidAt)) <= RECENT_PAYMENT_WINDOW_MS
+    )
+    .sort((left, right) => Date.parse(right.paidAt) - Date.parse(left.paidAt));
+  return recentlyPaid[0]?.taxYear ?? null;
+}
+
+function isPurchaseHistoryPass(pass: TaxYearPass): pass is PurchaseHistoryPass {
+  return pass.status !== "PENDING";
+}
+
+function isHttpsUrl(value: unknown): value is string {
+  if (typeof value !== "string") {
+    return false;
+  }
+  try {
+    return new URL(value).protocol === "https:";
+  } catch {
+    return false;
+  }
 }
 
 function parseYearSelection(value: string | null): YearSelection | null {
@@ -170,21 +271,26 @@ function resolveYearSelection(
   selectedYear: YearSelection | null,
   requestedYear: YearSelection | null
 ): YearSelection {
+  // All years is admin-only; a tax year pass covers one year.
   const isAvailable = (year: YearSelection | null): year is YearSelection =>
-    year === ALL_YEARS || (year !== null && overview.years.some((item) => item.taxYear === year));
+    year === ALL_YEARS
+      ? overview.allYearsUnlocked
+      : year !== null && overview.years.some((item) => item.taxYear === year);
   if (isAvailable(selectedYear)) {
     return selectedYear;
   }
   if (isAvailable(requestedYear)) {
     return requestedYear;
   }
-  // The current year is still in progress, so tax work most likely wants the newest finished one.
+  // The current year is still in progress, so tax work most likely wants the newest finished one,
+  // preferably one the reader can already open. A pass for one year never unlocks another.
+  const isFinishedWithTrades = (item: TaxYearOverviewItem) =>
+    item.taxYear < overview.currentTaxYear && item.closedTradeCount > 0;
   return (
-    newestTaxYear(
-      overview.years.filter(
-        (item) => item.taxYear < overview.currentTaxYear && item.closedTradeCount > 0
-      )
-    ) ?? overview.currentTaxYear
+    newestTaxYear(overview.years.filter((item) => item.unlocked && isFinishedWithTrades(item))) ??
+    newestTaxYear(overview.years.filter((item) => item.unlocked)) ??
+    newestTaxYear(overview.years.filter(isFinishedWithTrades)) ??
+    overview.currentTaxYear
   );
 }
 
@@ -226,6 +332,20 @@ function formatMoney(value: number, currency: string) {
 // Option and stock prices keep up to 4 decimals, like the recorded prices.
 function formatPrice(value: number) {
   return value.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 });
+}
+
+function formatMinorUnits(amount: number, currency: string) {
+  try {
+    const formatter = new Intl.NumberFormat(undefined, { style: "currency", currency });
+    const fractionDigits = formatter.resolvedOptions().maximumFractionDigits ?? 2;
+    return formatter.format(amount / 10 ** fractionDigits);
+  } catch {
+    return `${(amount / 100).toFixed(2)} ${currency}`;
+  }
+}
+
+function formatInstantDate(instant: string) {
+  return new Intl.DateTimeFormat(undefined, { dateStyle: "medium" }).format(new Date(instant));
 }
 
 function formatWinRate(row: SummaryRow) {
@@ -288,19 +408,24 @@ function describeSelection(
 }
 
 export default function Reports() {
-  const { user, token, initializing, loginButton, logout, profile } = useAuth();
+  const { user, token, initializing, loginButton, logout } = useAuth();
+  const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const isSignedIn = Boolean(user && token);
-  const isAdmin = Boolean(profile?.admin);
-  const canViewReports = isSignedIn && isAdmin;
   const requestedYear = parseYearSelection(searchParams.get("year"));
+  const checkoutParam = searchParams.get("checkout");
 
   const [overview, setOverview] = useState<TaxYearOverview | null>(null);
   const [overviewError, setOverviewError] = useState<string | null>(null);
+  const [passes, setPasses] = useState<TaxYearPass[]>([]);
+  const [passesError, setPassesError] = useState<string | null>(null);
   const [accounts, setAccounts] = useState<TradingAccount[]>([]);
   const [accountsError, setAccountsError] = useState<string | null>(null);
   const [selectedYear, setSelectedYear] = useState<YearSelection | null>(null);
   const [sessionExpired, setSessionExpired] = useState(false);
+  const [checkoutReturn, setCheckoutReturn] = useState<CheckoutReturn | null>(null);
+  const [checkoutStartingYear, setCheckoutStartingYear] = useState<number | null>(null);
+  const [checkoutError, setCheckoutError] = useState<string | null>(null);
   // Tagged with the filters it was loaded for, so a summary for other filters is never shown.
   const [summary, setSummary] = useState<{ filtersKey: string; data: TaxReportSummary } | null>(null);
   const [summaryLoading, setSummaryLoading] = useState(false);
@@ -309,9 +434,12 @@ export default function Reports() {
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const [downloadingReportTypes, setDownloadingReportTypes] = useState<TaxReportExportType[]>([]);
   const downloadsInFlightRef = useRef(new Set<TaxReportExportType>());
-  // Bumped on every sign-in and sign-out, so a response for an earlier session is dropped.
-  const sessionGenerationRef = useRef(0);
   const overviewRequestIdRef = useRef(0);
+  const passesRequestIdRef = useRef(0);
+  const unmountedRef = useRef(false);
+  // Bumped on every sign-in and sign-out, so a download for an earlier session is dropped.
+  const sessionGenerationRef = useRef(0);
+  const checkoutRecoveryTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
   // Account selection holds account ids plus UNASSIGNED_ACCOUNT, like the trade list's filter.
   const [accountSelection, setAccountSelection] = useState<string[]>([]);
@@ -322,6 +450,16 @@ export default function Reports() {
   const [includeNotes, setIncludeNotes] = useState(false);
 
   const yearSelection = overview ? resolveYearSelection(overview, selectedYear, requestedYear) : null;
+  const selectedItem =
+    overview && yearSelection !== ALL_YEARS
+      ? overview.years.find((item) => item.taxYear === yearSelection) ?? null
+      : null;
+  const selectionUnlocked =
+    yearSelection === ALL_YEARS ? Boolean(overview?.allYearsUnlocked) : Boolean(selectedItem?.unlocked);
+  const confirmingTaxYear = checkoutReturn?.phase === "confirming" ? checkoutReturn.taxYear : null;
+  // A retried FAILED pass stays FAILED until its webhook lands, so don't call that payment failed yet.
+  const awaitingCheckoutConfirmation =
+    checkoutReturn?.phase === "confirming" || checkoutReturn?.phase === "timeout";
 
   const reportFilters: TaxReportFilters = {
     taxYear: yearSelection === ALL_YEARS ? null : yearSelection,
@@ -366,36 +504,54 @@ export default function Reports() {
     logout();
   }, [logout]);
 
-  // Only the newest request may write, so a retry or an earlier session's late reply can't win.
-  const loadOverview = useCallback(async () => {
-    const requestId = ++overviewRequestIdRef.current;
-    setOverviewError(null);
-    try {
-      const latest = await fetchTaxYearOverview();
-      if (requestId === overviewRequestIdRef.current) {
-        setOverview(latest);
-      }
-    } catch (error) {
-      if (requestId !== overviewRequestIdRef.current) {
-        return;
-      }
+  const handleLoadError = useCallback(
+    (error: unknown, setError: (message: string) => void, fallback: string) => {
       if (isUnauthorized(error)) {
         handleUnauthorized();
         return;
       }
-      setOverviewError(errorMessage(error, "Tax years could not be loaded."));
-    }
-  }, [handleUnauthorized]);
+      setError(errorMessage(error, fallback));
+    },
+    [handleUnauthorized]
+  );
 
-  useEffect(() => {
-    if (isSignedIn) {
-      setSessionExpired(false);
+  // Only the newest request may write, so a slow initial load can't undo a fresher poll result.
+  const loadOverview = useCallback(async () => {
+    const requestId = ++overviewRequestIdRef.current;
+    try {
+      const latest = await fetchTaxYearOverview();
+      if (requestId !== overviewRequestIdRef.current) {
+        return null;
+      }
+      setOverview(latest);
+      setOverviewError(null);
+      return latest;
+    } catch (error) {
+      if (requestId === overviewRequestIdRef.current) {
+        handleLoadError(error, setOverviewError, "Tax years could not be loaded.");
+      }
+      return null;
     }
-  }, [isSignedIn]);
+  }, [handleLoadError]);
+
+  const loadPasses = useCallback(async () => {
+    const requestId = ++passesRequestIdRef.current;
+    try {
+      const latest = await fetchTaxYearPasses();
+      if (requestId === passesRequestIdRef.current) {
+        setPasses(latest);
+        setPassesError(null);
+      }
+    } catch (error) {
+      if (requestId === passesRequestIdRef.current) {
+        handleLoadError(error, setPassesError, "Purchase history could not be loaded.");
+      }
+    }
+  }, [handleLoadError]);
 
   useEffect(() => {
     sessionGenerationRef.current += 1;
-  }, [canViewReports]);
+  }, [isSignedIn]);
 
   // Leaving the page drops its late replies too: no saved file and no sign-out from an old request.
   useEffect(
@@ -407,13 +563,16 @@ export default function Reports() {
   );
 
   useEffect(() => {
-    if (!canViewReports) {
-      // Nothing from one admin's session may carry over to the next sign-in.
+    if (!isSignedIn) {
+      // Nothing from one session may carry over to the next sign-in.
       overviewRequestIdRef.current += 1;
+      passesRequestIdRef.current += 1;
       setOverview(null);
       setOverviewError(null);
+      setPasses([]);
+      setPassesError(null);
       setAccounts([]);
-      setSelectedYear(null);
+      setAccountsError(null);
       setAccountSelection([]);
       setSymbols([]);
       setAssetTypes([]);
@@ -421,35 +580,164 @@ export default function Reports() {
       setDirections([]);
       setIncludeNotes(false);
       setDownloadError(null);
+      setSelectedYear(null);
+      setCheckoutReturn(null);
       return;
     }
+
+    setSessionExpired(false);
     void loadOverview();
+    void loadPasses();
     let active = true;
-    setAccountsError(null);
     listUserAccounts()
       .then((loadedAccounts) => {
         if (active) {
           setAccounts(loadedAccounts);
+          setAccountsError(null);
         }
       })
       .catch((error: unknown) => {
-        if (!active) {
-          return;
+        if (active) {
+          handleLoadError(
+            error,
+            setAccountsError,
+            "Accounts could not be loaded, so the account filter is empty."
+          );
         }
-        if (isUnauthorized(error)) {
-          handleUnauthorized();
-          return;
-        }
-        setAccountsError(errorMessage(error, "Accounts could not be loaded, so the account filter is empty."));
       });
     return () => {
       active = false;
     };
-  }, [canViewReports, handleUnauthorized, loadOverview]);
+  }, [handleLoadError, isSignedIn, loadOverview, loadPasses]);
+
+  // Stripe returns here after payment, usually before or just after its webhook marks the pass PAID.
+  useEffect(() => {
+    if (!isSignedIn || checkoutParam !== "success") {
+      return;
+    }
+    let cancelled = false;
+    let pollTimer: ReturnType<typeof setTimeout> | undefined;
+    const waitForNextPoll = () =>
+      new Promise<void>((resolve) => {
+        pollTimer = setTimeout(resolve, CHECKOUT_POLL_INTERVAL_MS);
+      });
+    const finishCheckoutReturn = (taxYear: number | null) => {
+      clearPendingCheckoutYear();
+      const remainingParams = new URLSearchParams(searchParams);
+      remainingParams.delete("checkout");
+      remainingParams.delete("session_id");
+      if (taxYear !== null) {
+        // A reload, which the timeout alert asks for, must reopen this year, not the default one.
+        remainingParams.set("year", String(taxYear));
+      }
+      const search = remainingParams.toString();
+      navigate({ search: search ? `?${search}` : "" }, { replace: true });
+    };
+
+    const confirmCheckout = async () => {
+      let taxYear = readPendingCheckoutYear();
+      setCheckoutReturn({ phase: "confirming", taxYear });
+      if (taxYear !== null) {
+        setSelectedYear(taxYear);
+      }
+      for (let attempt = 1; attempt <= CHECKOUT_POLL_MAX_ATTEMPTS; attempt += 1) {
+        if (attempt > 1) {
+          await waitForNextPoll();
+        }
+        if (cancelled) return;
+        if (taxYear === null) {
+          // Checkout started in another tab or origin, so wait until a pass shows up as just paid.
+          try {
+            taxYear = recentlyPaidPassYear(await fetchTaxYearPasses(), Date.now());
+          } catch (error) {
+            if (cancelled) return;
+            if (isUnauthorized(error)) {
+              handleUnauthorized();
+              return;
+            }
+          }
+          if (cancelled) return;
+          if (taxYear === null) continue;
+        }
+        const latest = await loadOverview();
+        if (cancelled) return;
+        const passStatus = latest?.years.find((item) => item.taxYear === taxYear)?.passStatus;
+        if (passStatus === "PAID" || passStatus === "PROCESSING") {
+          // PROCESSING can take days to clear, so stop polling; the unlock panel explains it.
+          setSelectedYear(taxYear);
+          setCheckoutReturn(passStatus === "PAID" ? { phase: "paid", taxYear } : null);
+          finishCheckoutReturn(taxYear);
+          void loadPasses();
+          return;
+        }
+      }
+      setCheckoutReturn({ phase: "timeout" });
+      finishCheckoutReturn(taxYear);
+      void loadPasses();
+    };
+
+    void confirmCheckout();
+    return () => {
+      cancelled = true;
+      clearTimeout(pollTimer);
+    };
+  }, [checkoutParam, handleUnauthorized, isSignedIn, loadOverview, loadPasses, navigate, searchParams]);
+
+  // Pin the default so a later refetch (say, after a refund) can't move the selection elsewhere.
+  useEffect(() => {
+    if (overview && selectedYear === null) {
+      setSelectedYear(resolveYearSelection(overview, null, requestedYear));
+    }
+  }, [overview, requestedYear, selectedYear]);
+
+  // A back navigation from Stripe can restore this page from the bfcache mid-redirect.
+  useEffect(() => {
+    const handlePageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) {
+        clearTimeout(checkoutRecoveryTimerRef.current);
+        setCheckoutStartingYear(null);
+      }
+    };
+    window.addEventListener("pageshow", handlePageShow);
+    return () => window.removeEventListener("pageshow", handlePageShow);
+  }, []);
+
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+      clearTimeout(checkoutRecoveryTimerRef.current);
+    };
+  }, []);
+
+  // Resolves to the message to show for a failed report request, or null when there is none.
+  const resolveReportError = useCallback(
+    async (error: unknown, taxYear: number | null) => {
+      if (isUnauthorized(error)) {
+        handleUnauthorized();
+        return null;
+      }
+      if (error instanceof ApiError && error.status === 403 && taxYear !== null) {
+        // Either the pass is gone (refund) or a filtered account is not the caller's.
+        void loadPasses();
+        const latest = await loadOverview();
+        const stillUnlocked = latest?.years.some(
+          (item) => item.taxYear === taxYear && item.unlocked
+        );
+        // The unlock panel replaces the report and explains a lost pass. A failed or superseded
+        // refetch proves nothing, so the message stays.
+        if (latest && !stillUnlocked) {
+          return null;
+        }
+      }
+      return errorMessage(error, "The report could not be loaded.");
+    },
+    [handleUnauthorized, loadOverview, loadPasses]
+  );
 
   useEffect(() => {
     setSummaryError(null);
-    if (!canViewReports || yearSelection === null) {
+    if (!isSignedIn || yearSelection === null || !selectionUnlocked) {
       setSummary(null);
       return;
     }
@@ -460,23 +748,23 @@ export default function Reports() {
     }
     let active = true;
     const filtersKey = reportFiltersKey;
+    const filters = JSON.parse(filtersKey) as TaxReportFilters;
     setSummaryLoading(true);
-    fetchTaxReportSummary(JSON.parse(filtersKey) as TaxReportFilters)
+    fetchTaxReportSummary(filters)
       .then((loadedSummary) => {
         if (active) {
           setSummary({ filtersKey, data: loadedSummary });
         }
       })
-      .catch((error: unknown) => {
+      .catch(async (error: unknown) => {
         if (!active) {
           return;
         }
         setSummary(null);
-        if (isUnauthorized(error)) {
-          handleUnauthorized();
-          return;
+        const message = await resolveReportError(error, filters.taxYear ?? null);
+        if (active) {
+          setSummaryError(message);
         }
-        setSummaryError(errorMessage(error, "The report could not be loaded."));
       })
       .finally(() => {
         if (active) {
@@ -486,7 +774,20 @@ export default function Reports() {
     return () => {
       active = false;
     };
-  }, [canViewReports, handleUnauthorized, reportFiltersKey, summaryReloadCount, symbolsError, yearSelection]);
+  }, [
+    isSignedIn,
+    reportFiltersKey,
+    resolveReportError,
+    selectionUnlocked,
+    summaryReloadCount,
+    symbolsError,
+    yearSelection,
+  ]);
+
+  const handleSelectYear = (year: YearSelection) => {
+    setSelectedYear(year);
+    setCheckoutError(null);
+  };
 
   const handleClearFilters = () => {
     setAccountSelection([]);
@@ -494,6 +795,41 @@ export default function Reports() {
     setAssetTypes([]);
     setCurrencies([]);
     setDirections([]);
+  };
+
+  const handleUnlock = async (taxYear: number) => {
+    if (checkoutStartingYear !== null) {
+      return;
+    }
+    setCheckoutError(null);
+    setCheckoutStartingYear(taxYear);
+    try {
+      const { checkoutUrl } = await startTaxYearCheckout(taxYear);
+      if (unmountedRef.current) {
+        // The user left this page while checkout was starting, so don't send them to Stripe.
+        return;
+      }
+      if (!isHttpsUrl(checkoutUrl)) {
+        throw new Error("Checkout link is invalid. Try again later.");
+      }
+      writePendingCheckoutYear(taxYear);
+      window.location.assign(checkoutUrl);
+      checkoutRecoveryTimerRef.current = setTimeout(
+        () => setCheckoutStartingYear(null),
+        CHECKOUT_REDIRECT_RECOVERY_MS
+      );
+    } catch (error) {
+      setCheckoutStartingYear(null);
+      if (isUnauthorized(error)) {
+        handleUnauthorized();
+        return;
+      }
+      setCheckoutError(errorMessage(error, "Checkout could not be started."));
+      if (error instanceof ApiError && error.status === 409) {
+        void loadOverview();
+        void loadPasses();
+      }
+    }
   };
 
   const handleDownload = async (reportType: TaxReportExportType) => {
@@ -521,10 +857,9 @@ export default function Reports() {
       if (sessionGeneration !== sessionGenerationRef.current) {
         return;
       }
-      if (isUnauthorized(error)) {
-        handleUnauthorized();
-      } else {
-        setDownloadError(errorMessage(error, "The export could not be downloaded."));
+      const message = await resolveReportError(error, reportFilters.taxYear ?? null);
+      if (message !== null) {
+        setDownloadError(message);
       }
     } finally {
       downloadsInFlightRef.current.delete(reportType);
@@ -534,18 +869,19 @@ export default function Reports() {
 
   // A summary for other filters stays hidden while the new one loads.
   const visibleSummary = summary?.filtersKey === reportFiltersKey ? summary.data : null;
+  const purchaseHistory = passes.filter(isPurchaseHistoryPass);
 
   return (
     <>
       <Toolbar sx={{ px: { xs: 2, sm: 3 } }}>
         <Button
           component={RouterLink}
-          to="/admin"
+          to="/"
           variant="outlined"
           size="small"
           startIcon={<ArrowBackIcon />}
         >
-          Back to admin
+          Back to app
         </Button>
       </Toolbar>
 
@@ -556,32 +892,52 @@ export default function Reports() {
               <Typography variant="h4" component="h1" fontWeight={800}>
                 Tax reports
               </Typography>
-              <Chip label="Admin preview" size="small" color="warning" variant="outlined" />
+              {overview?.allYearsUnlocked && (
+                <Chip label="Admin: all years unlocked" size="small" color="warning" variant="outlined" />
+              )}
             </Stack>
             <Typography color="text.secondary" sx={{ mt: 0.5 }}>
-              Summaries and accountant exports of your closed trades. Pick a tax year, accounts and
-              symbols in any mix, or leave them empty for everything.
+              Summaries and accountant exports of your closed trades, by tax year, account and
+              symbol. One-time payment per tax year, no subscription.
             </Typography>
           </Box>
+
+          {checkoutReturn?.phase === "confirming" && (
+            <Alert severity="info" icon={<CircularProgress size={20} />}>
+              Payment received — confirming your tax year pass…
+            </Alert>
+          )}
+          {checkoutReturn?.phase === "paid" && (
+            <Alert severity="success" onClose={() => setCheckoutReturn(null)}>
+              Your {checkoutReturn.taxYear} tax year pass is active. Reports and exports are
+              unlocked.
+            </Alert>
+          )}
+          {checkoutReturn?.phase === "timeout" && (
+            <Alert severity="warning" onClose={() => setCheckoutReturn(null)}>
+              Still confirming — refresh in a minute.
+            </Alert>
+          )}
 
           {initializing && !user && <Alert severity="info">Checking session…</Alert>}
           {!initializing && !isSignedIn && (
             <Stack spacing={2} alignItems="flex-start">
-              <Alert severity={sessionExpired ? "warning" : "info"} sx={{ alignSelf: "stretch" }}>
-                {sessionExpired
-                  ? "Your session expired. Sign in again to view your tax reports."
-                  : "Sign in to view your tax reports."}
-              </Alert>
+              {sessionExpired ? (
+                <Alert severity="warning" sx={{ alignSelf: "stretch" }}>
+                  Your session expired. Sign in again to view your tax reports.
+                </Alert>
+              ) : (
+                <Alert severity="info" sx={{ alignSelf: "stretch" }}>
+                  {checkoutParam === "success"
+                    ? "Payment received. Sign in to confirm your tax year pass."
+                    : "Sign in to view your tax years, unlock reports, and download exports."}
+                </Alert>
+              )}
               <Box>{loginButton}</Box>
             </Stack>
           )}
-          {isSignedIn && !isAdmin && (
-            <Alert severity="info">
-              Tax reports are in preview and available to admins only for now.
-            </Alert>
-          )}
 
-          {canViewReports && overviewError && (
+          {isSignedIn && overviewError && (
             <Alert
               severity="error"
               action={
@@ -593,11 +949,11 @@ export default function Reports() {
               {overviewError}
             </Alert>
           )}
-          {canViewReports && !overview && !overviewError && (
+          {isSignedIn && !overview && !overviewError && (
             <LinearProgress aria-label="Loading tax years" />
           )}
 
-          {canViewReports && overview && yearSelection !== null && (
+          {isSignedIn && overview && yearSelection !== null && (
             <>
               <Box component="section" aria-labelledby="tax-year-heading">
                 <Typography id="tax-year-heading" variant="h6" component="h2" sx={{ mb: 1.5 }}>
@@ -610,71 +966,96 @@ export default function Reports() {
                     gap: 1.5,
                   }}
                 >
-                  <YearTile
-                    label="All years"
-                    closedTradeCount={allYearsTradeCount}
-                    selected={yearSelection === ALL_YEARS}
-                    onSelect={() => setSelectedYear(ALL_YEARS)}
-                  />
+                  {overview.allYearsUnlocked && (
+                    <YearTile
+                      label="All years"
+                      closedTradeCount={allYearsTradeCount}
+                      selected={yearSelection === ALL_YEARS}
+                      // Stripe's page doesn't name the year, so keep the started year on screen.
+                      disabled={checkoutStartingYear !== null}
+                      onSelect={() => handleSelectYear(ALL_YEARS)}
+                    />
+                  )}
                   {overview.years.map((item) => (
                     <YearTile
                       key={item.taxYear}
                       label={String(item.taxYear)}
                       closedTradeCount={item.closedTradeCount}
+                      item={item}
                       selected={item.taxYear === yearSelection}
-                      onSelect={() => setSelectedYear(item.taxYear)}
+                      disabled={checkoutStartingYear !== null}
+                      onSelect={() => handleSelectYear(item.taxYear)}
                     />
                   ))}
                 </Box>
               </Box>
 
-              <ReportFiltersPanel
-                accountOptions={accountOptions}
-                accountsError={accountsError}
-                accountSelection={accountSelection}
-                onAccountSelectionChange={setAccountSelection}
-                symbolOptions={symbolOptions}
-                symbols={symbols}
-                onSymbolsChange={(nextSymbols) => setSymbols(normalizeSymbols(nextSymbols))}
-                symbolsError={symbolsError}
-                assetTypes={assetTypes}
-                onAssetTypesChange={setAssetTypes}
-                currencies={currencies}
-                onCurrenciesChange={setCurrencies}
-                directions={directions}
-                onDirectionsChange={setDirections}
-                hasFilters={hasFilters}
-                onClearFilters={handleClearFilters}
-              />
-              <SummaryOverview
-                yearSelection={yearSelection}
-                summary={visibleSummary}
-                loading={summaryLoading}
-                error={summaryError}
-                onRetry={() => setSummaryReloadCount((count) => count + 1)}
-              />
-              {visibleSummary && visibleSummary.positions.length > 0 && (
-                <PositionsTable positions={visibleSummary.positions} />
-              )}
-              <ExportsPanel
-                selectionDescription={describeSelection(
-                  yearSelection,
-                  accountLabels,
-                  symbols,
-                  otherFilterCount
-                )}
-                downloadingReportTypes={downloadingReportTypes}
-                includeNotes={includeNotes}
-                onIncludeNotesChange={setIncludeNotes}
-                onDownload={(reportType) => void handleDownload(reportType)}
-                error={downloadError}
-                onDismissError={() => setDownloadError(null)}
-              />
-              {visibleSummary && visibleSummary.tradeCount > 0 && (
-                <SummaryBreakdowns summary={visibleSummary} />
+              {selectionUnlocked ? (
+                <>
+                  <ReportFiltersPanel
+                    accountOptions={accountOptions}
+                    accountsError={accountsError}
+                    accountSelection={accountSelection}
+                    onAccountSelectionChange={setAccountSelection}
+                    symbolOptions={symbolOptions}
+                    symbols={symbols}
+                    onSymbolsChange={(nextSymbols) => setSymbols(normalizeSymbols(nextSymbols))}
+                    symbolsError={symbolsError}
+                    assetTypes={assetTypes}
+                    onAssetTypesChange={setAssetTypes}
+                    currencies={currencies}
+                    onCurrenciesChange={setCurrencies}
+                    directions={directions}
+                    onDirectionsChange={setDirections}
+                    hasFilters={hasFilters}
+                    onClearFilters={handleClearFilters}
+                  />
+                  <SummaryOverview
+                    yearSelection={yearSelection}
+                    summary={visibleSummary}
+                    loading={summaryLoading}
+                    error={summaryError}
+                    onRetry={() => setSummaryReloadCount((count) => count + 1)}
+                  />
+                  {visibleSummary && visibleSummary.positions.length > 0 && (
+                    <PositionsTable positions={visibleSummary.positions} />
+                  )}
+                  <ExportsPanel
+                    selectionDescription={describeSelection(
+                      yearSelection,
+                      accountLabels,
+                      symbols,
+                      otherFilterCount
+                    )}
+                    downloadingReportTypes={downloadingReportTypes}
+                    includeNotes={includeNotes}
+                    onIncludeNotesChange={setIncludeNotes}
+                    onDownload={(reportType) => void handleDownload(reportType)}
+                    error={downloadError}
+                    onDismissError={() => setDownloadError(null)}
+                  />
+                  {visibleSummary && visibleSummary.tradeCount > 0 && (
+                    <SummaryBreakdowns summary={visibleSummary} />
+                  )}
+                </>
+              ) : (
+                selectedItem && (
+                  <UnlockPanel
+                    item={selectedItem}
+                    overview={overview}
+                    checkoutStartingYear={checkoutStartingYear}
+                    confirming={confirmingTaxYear === selectedItem.taxYear}
+                    awaitingCheckoutConfirmation={awaitingCheckoutConfirmation}
+                    error={checkoutError}
+                    onUnlock={(taxYear) => void handleUnlock(taxYear)}
+                  />
+                )
               )}
             </>
           )}
+
+          {isSignedIn && passesError && <Alert severity="warning">{passesError}</Alert>}
+          {isSignedIn && purchaseHistory.length > 0 && <PurchaseHistory passes={purchaseHistory} />}
         </Stack>
       </Container>
     </>
@@ -684,18 +1065,35 @@ export default function Reports() {
 function YearTile({
   label,
   closedTradeCount,
+  item,
   selected,
+  disabled,
   onSelect,
 }: {
   label: string;
   closedTradeCount: number;
+  // The tax year's pass state; the All years tile has none.
+  item?: TaxYearOverviewItem;
   selected: boolean;
+  disabled: boolean;
   onSelect: () => void;
 }) {
+  const processing = item !== undefined && !item.unlocked && item.passStatus === "PROCESSING";
+  const statusLabel = item === undefined ? null : item.unlocked ? "Unlocked" : processing ? "Processing" : "Locked";
+  const statusIcon =
+    item === undefined ? null : item.unlocked ? (
+      <LockOpenIcon fontSize="small" color="success" />
+    ) : processing ? (
+      <HourglassTopIcon fontSize="small" color="info" />
+    ) : (
+      <LockOutlinedIcon fontSize="small" color="action" />
+    );
+
   return (
     <ToggleButton
       value={label}
       selected={selected}
+      disabled={disabled}
       onChange={onSelect}
       color="primary"
       sx={{
@@ -713,13 +1111,232 @@ function YearTile({
         },
       }}
     >
-      <Typography variant="h6" component="span" fontWeight={700}>
-        {label}
-      </Typography>
+      <Stack component="span" direction="row" spacing={1} alignItems="center" sx={{ width: "100%" }}>
+        <Typography variant="h6" component="span" fontWeight={700} sx={{ flexGrow: 1 }}>
+          {label}
+        </Typography>
+        {statusIcon}
+      </Stack>
       <Typography variant="caption" component="span" color="text.secondary" sx={{ display: "block" }}>
         {formatClosedTradeCount(closedTradeCount)}
       </Typography>
+      {statusLabel && (
+        <Typography variant="caption" component="span" fontWeight={600} sx={{ display: "block" }}>
+          {statusLabel}
+        </Typography>
+      )}
     </ToggleButton>
+  );
+}
+
+function UnlockPanel({
+  item,
+  overview,
+  checkoutStartingYear,
+  confirming,
+  awaitingCheckoutConfirmation,
+  error,
+  onUnlock,
+}: {
+  item: TaxYearOverviewItem;
+  overview: TaxYearOverview;
+  checkoutStartingYear: number | null;
+  confirming: boolean;
+  awaitingCheckoutConfirmation: boolean;
+  error: string | null;
+  onUnlock: (taxYear: number) => void;
+}) {
+  const starting = checkoutStartingYear === item.taxYear;
+  const inProgress = item.taxYear === overview.currentTaxYear;
+  const price = overview.price
+    ? formatMinorUnits(overview.price.amountCents, overview.price.currency)
+    : null;
+  const included = [
+    {
+      name: "Summary in the app, filtered by account and symbol",
+      description:
+        "Totals, margin interest for the year, position round-ups, and breakdowns by month, account, symbol and asset type, per currency.",
+    },
+    ...TAX_REPORT_EXPORTS.map((report) => ({
+      name: report.format === "CSV" ? `${report.name} CSV` : report.name,
+      description: report.description,
+    })),
+  ];
+
+  return (
+    <Paper
+      variant="outlined"
+      component="section"
+      aria-labelledby="unlock-heading"
+      sx={{ p: { xs: 2, sm: 3 } }}
+    >
+      <Stack spacing={2}>
+        <Stack direction="row" spacing={1} alignItems="center">
+          <LockOutlinedIcon color="action" />
+          <Typography id="unlock-heading" variant="h5" component="h2" fontWeight={700}>
+            Unlock {item.taxYear}
+          </Typography>
+        </Stack>
+        <Box>
+          {price && (
+            <Typography variant="h4" component="p" fontWeight={800}>
+              {price}
+            </Typography>
+          )}
+          <Typography color="text.secondary">
+            One-time payment for the {item.taxYear} tax year pass. No subscription and no renewal.
+          </Typography>
+        </Box>
+        <Box>
+          <Typography>
+            {formatClosedTradeCount(item.closedTradeCount)} recorded in {item.taxYear}
+            {inProgress ? " so far" : ""}.
+          </Typography>
+          {inProgress && (
+            <Typography variant="body2" color="text.secondary">
+              The {item.taxYear} tax year is still in progress. The pass also covers trades you add
+              later.
+            </Typography>
+          )}
+        </Box>
+        {item.closedTradeCount === 0 && (
+          <Alert severity="warning" role="note">
+            No closed trades are recorded in {item.taxYear} yet. A {item.taxYear} pass does not
+            unlock any other tax year.
+          </Alert>
+        )}
+
+        <Box>
+          <Typography variant="subtitle2" component="h3">
+            What&apos;s included
+          </Typography>
+          <List dense disablePadding>
+            {included.map((feature) => (
+              <ListItem key={feature.name} disableGutters alignItems="flex-start">
+                <ListItemIcon sx={{ minWidth: 32, mt: 0.75 }}>
+                  <CheckIcon fontSize="small" color="success" />
+                </ListItemIcon>
+                <ListItemText primary={feature.name} secondary={feature.description} />
+              </ListItem>
+            ))}
+          </List>
+        </Box>
+
+        {item.passStatus === "PROCESSING" && (
+          <Alert severity="info">
+            Payment processing — reports unlock when your payment clears.
+          </Alert>
+        )}
+        {item.passStatus === "FAILED" && !awaitingCheckoutConfirmation && (
+          <Alert severity="warning">
+            Your last payment for {item.taxYear} did not go through. You can try again.
+          </Alert>
+        )}
+        {item.passStatus === "REFUNDED" && (
+          <Alert severity="info">Your {item.taxYear} tax year pass was refunded.</Alert>
+        )}
+
+        <Stack spacing={1} alignItems="flex-start">
+          <Button
+            variant="contained"
+            onClick={() => onUnlock(item.taxYear)}
+            disabled={!item.purchasable || checkoutStartingYear !== null || confirming}
+            startIcon={starting ? <CircularProgress size={18} color="inherit" /> : <LockOpenIcon />}
+          >
+            Unlock {item.taxYear}
+          </Button>
+          {!overview.checkoutEnabled && (
+            <Typography variant="body2" color="text.secondary">
+              Checkout is not available yet.
+            </Typography>
+          )}
+          {overview.checkoutEnabled && !item.purchasable && item.passStatus !== "PROCESSING" && (
+            <Typography variant="body2" color="text.secondary">
+              {item.taxYear > overview.currentTaxYear
+                ? `The ${item.taxYear} tax year hasn't started yet. You can unlock it from January 1, ${item.taxYear}.`
+                : "This tax year can't be unlocked."}
+            </Typography>
+          )}
+          {confirming && (
+            <Typography variant="body2" color="text.secondary">
+              Confirming your payment…
+            </Typography>
+          )}
+          {(item.passStatus === "PENDING" || item.passStatus === "FAILED") && !confirming && (
+            <Typography variant="body2" color="text.secondary">
+              Already paid? Confirmation can take a minute, so refresh before paying again.
+            </Typography>
+          )}
+          {error && (
+            <Alert severity="error" sx={{ alignSelf: "stretch" }}>
+              {error}
+            </Alert>
+          )}
+          <Typography variant="caption" color="text.secondary">
+            Payments are processed by Stripe. Refunds and other tax year pass terms are in the{" "}
+            <Link component={RouterLink} to="/terms-of-service">
+              Terms of Service
+            </Link>
+            .
+          </Typography>
+        </Stack>
+
+        <Divider />
+        <Typography variant="body2" color="text.secondary">
+          {EXPORT_DISCLOSURE}
+        </Typography>
+      </Stack>
+    </Paper>
+  );
+}
+
+function PurchaseHistory({ passes }: { passes: PurchaseHistoryPass[] }) {
+  return (
+    <Paper
+      variant="outlined"
+      component="section"
+      aria-labelledby="purchase-history-heading"
+      sx={{ p: { xs: 2, sm: 3 } }}
+    >
+      <Typography id="purchase-history-heading" variant="h6" component="h2">
+        Purchase history
+      </Typography>
+      <TableContainer sx={{ mt: 1 }}>
+        <Table size="small" aria-label="Purchase history" sx={COMPACT_TABLE_SX}>
+          <TableHead>
+            <TableRow>
+              <TableCell>Tax year</TableCell>
+              <TableCell>Status</TableCell>
+              <TableCell align="right">Amount</TableCell>
+              <TableCell>Paid</TableCell>
+            </TableRow>
+          </TableHead>
+          <TableBody>
+            {passes.map((pass) => (
+              <TableRow key={pass.id}>
+                <TableCell>{pass.taxYear}</TableCell>
+                <TableCell>
+                  <Chip
+                    label={PASS_STATUS_LABELS[pass.status]}
+                    color={PASS_STATUS_COLORS[pass.status]}
+                    size="small"
+                    variant="outlined"
+                  />
+                </TableCell>
+                <TableCell align="right" sx={{ whiteSpace: "nowrap" }}>
+                  {pass.amountTotal !== null && pass.currency
+                    ? formatMinorUnits(pass.amountTotal, pass.currency)
+                    : "—"}
+                </TableCell>
+                <TableCell sx={{ whiteSpace: "nowrap" }}>
+                  {pass.paidAt ? formatInstantDate(pass.paidAt) : "—"}
+                </TableCell>
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+      </TableContainer>
+    </Paper>
   );
 }
 
