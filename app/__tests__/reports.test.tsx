@@ -676,6 +676,116 @@ describe("Reports route", () => {
     expect(authState.logout).not.toHaveBeenCalled();
   });
 
+  it("hides the summary for the previous filters while the new one loads", async () => {
+    let resolveFiltered: (summary: TaxReportSummary) => void = () => {};
+    mockFetchTaxReportSummary.mockImplementation(async (filters) =>
+      filters.symbols?.length
+        ? new Promise<TaxReportSummary>((resolve) => (resolveFiltered = resolve))
+        : buildSummary({ taxYear: filters.taxYear ?? null })
+    );
+    const user = userEvent.setup();
+
+    renderReports();
+    expect(await screen.findByRole("region", { name: "USD totals" })).toBeInTheDocument();
+    await user.click(screen.getByRole("combobox", { name: "Symbols" }));
+    await user.click(await screen.findByRole("option", { name: "AAPL" }));
+    await user.keyboard("{Escape}");
+
+    await waitFor(() => expect(screen.queryByRole("region", { name: "USD totals" })).not.toBeInTheDocument());
+    expect(screen.queryByRole("table", { name: "Positions" })).not.toBeInTheDocument();
+    expect(screen.getByRole("progressbar", { name: "Loading summary" })).toBeInTheDocument();
+
+    await act(async () => resolveFiltered(buildSummary({ tradeCount: 3 })));
+    expect(await screen.findByRole("region", { name: "USD totals" })).toBeInTheDocument();
+  });
+
+  it("clears one session's filters and notes choice before the next sign-in", async () => {
+    authState.logout = vi.fn(() => {
+      authState.user = null;
+      authState.token = null;
+      authState.profile = null;
+    });
+    const user = userEvent.setup();
+    const router = renderReports();
+    await screen.findByRole("region", { name: "USD totals" });
+    await user.click(screen.getByLabelText("Include trade notes"));
+    await user.click(screen.getByRole("combobox", { name: "Symbols" }));
+    await user.click(await screen.findByRole("option", { name: "AAPL" }));
+    await user.keyboard("{Escape}");
+    mockFetchTaxReportSummary.mockRejectedValueOnce(new ApiError("Unauthorized", 401));
+    await user.click(screen.getByRole("button", { name: /^All years / }));
+    expect(await screen.findByText("Your session expired. Sign in again to view your tax reports.")).toBeInTheDocument();
+
+    authState.user = { sub: "user-2", email: "other-admin@example.com" };
+    authState.token = "cookie-session";
+    authState.profile = { id: "profile-2", admin: true };
+    await act(() => router.navigate("/reports"));
+
+    await screen.findByRole("region", { name: "USD totals" });
+    expect(mockFetchTaxReportSummary).toHaveBeenLastCalledWith({ taxYear: 2025, ...NO_FILTERS });
+    expect(screen.getByLabelText("Include trade notes")).not.toBeChecked();
+  });
+
+  it("drops a tax year overview that arrives after its session ended", async () => {
+    authState.logout = vi.fn(() => {
+      authState.user = null;
+      authState.token = null;
+      authState.profile = null;
+    });
+    let resolveStaleOverview: (overview: TaxYearOverview) => void = () => {};
+    let resolveNewOverview: (overview: TaxYearOverview) => void = () => {};
+    mockFetchTaxYearOverview
+      .mockImplementationOnce(() => new Promise<TaxYearOverview>((resolve) => (resolveStaleOverview = resolve)))
+      .mockImplementationOnce(() => new Promise<TaxYearOverview>((resolve) => (resolveNewOverview = resolve)));
+    mockListUserAccounts.mockRejectedValueOnce(new ApiError("Unauthorized", 401));
+
+    const router = renderReports();
+    expect(await screen.findByText("Your session expired. Sign in again to view your tax reports.")).toBeInTheDocument();
+    authState.user = { sub: "user-2", email: "other-admin@example.com" };
+    authState.token = "cookie-session";
+    authState.profile = { id: "profile-2", admin: true };
+    await act(() => router.navigate("/reports"));
+    await act(async () => resolveStaleOverview(adminOverview({ years: [yearItem(2019, { closedTradeCount: 9 })] })));
+
+    expect(screen.getByRole("progressbar", { name: "Loading tax years" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^2019 / })).not.toBeInTheDocument();
+
+    await act(async () => resolveNewOverview(adminOverview()));
+    expect(await screen.findByRole("button", { name: /^2025 / })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^2019 / })).not.toBeInTheDocument();
+  });
+
+  it("defaults to the newest finished year whatever order the years arrive in", async () => {
+    mockFetchTaxYearOverview.mockResolvedValue(
+      adminOverview({
+        years: [
+          yearItem(2023, { closedTradeCount: 5 }),
+          yearItem(2026, { closedTradeCount: 120 }),
+          yearItem(2025, { closedTradeCount: 412 }),
+          yearItem(2024, { closedTradeCount: 7 }),
+        ],
+      })
+    );
+
+    renderReports();
+
+    expect(await screen.findByRole("heading", { name: "2025 summary" })).toBeInTheDocument();
+  });
+
+  it("shows fractional position quantities to eight decimals", async () => {
+    mockFetchTaxReportSummary.mockResolvedValue(
+      buildSummary({
+        positions: [{ ...shortCallsPosition(), instrument: "STOCK", direction: "LONG", quantity: 0.00041234 }],
+      })
+    );
+
+    renderReports();
+
+    const positionsTable = await screen.findByRole("table", { name: "Positions" });
+    expect(within(positionsTable).getByText((0.00041234).toLocaleString(undefined, { maximumFractionDigits: 8 })))
+      .toBeInTheDocument();
+  });
+
   it("signs out with a session-expired prompt on 401", async () => {
     authState.logout = vi.fn(() => {
       authState.user = null;

@@ -292,10 +292,18 @@ function resolveYearSelection(
   const isFinishedWithTrades = (item: TaxYearOverviewItem) =>
     item.taxYear < overview.currentTaxYear && item.closedTradeCount > 0;
   return (
-    overview.years.find((item) => item.unlocked && isFinishedWithTrades(item))?.taxYear ??
-    overview.years.find((item) => item.unlocked)?.taxYear ??
-    overview.years.find(isFinishedWithTrades)?.taxYear ??
+    newestTaxYear(overview.years.filter((item) => item.unlocked && isFinishedWithTrades(item))) ??
+    newestTaxYear(overview.years.filter((item) => item.unlocked)) ??
+    newestTaxYear(overview.years.filter(isFinishedWithTrades)) ??
     overview.currentTaxYear
+  );
+}
+
+// By value, so the default doesn't depend on the order the API lists years in.
+function newestTaxYear(items: { taxYear: number }[]) {
+  return items.reduce<number | null>(
+    (newest, item) => (newest === null || item.taxYear > newest ? item.taxYear : newest),
+    null
   );
 }
 
@@ -423,7 +431,8 @@ export default function Reports() {
   const [checkoutReturn, setCheckoutReturn] = useState<CheckoutReturn | null>(null);
   const [checkoutStartingYear, setCheckoutStartingYear] = useState<number | null>(null);
   const [checkoutError, setCheckoutError] = useState<string | null>(null);
-  const [summary, setSummary] = useState<TaxReportSummary | null>(null);
+  // Tagged with the filters it was loaded for, so a summary for other filters is never shown.
+  const [summary, setSummary] = useState<{ filtersKey: string; data: TaxReportSummary } | null>(null);
   const [summaryLoading, setSummaryLoading] = useState(false);
   const [summaryError, setSummaryError] = useState<string | null>(null);
   const [summaryReloadCount, setSummaryReloadCount] = useState(0);
@@ -433,6 +442,8 @@ export default function Reports() {
   const overviewRequestIdRef = useRef(0);
   const passesRequestIdRef = useRef(0);
   const unmountedRef = useRef(false);
+  // Bumped on every sign-in and sign-out, so a download for an earlier session is dropped.
+  const sessionGenerationRef = useRef(0);
   const checkoutRecoveryTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
   // Account selection holds account ids plus UNASSIGNED_ACCOUNT, like the trade list's filter.
@@ -543,7 +554,12 @@ export default function Reports() {
   }, [handleLoadError]);
 
   useEffect(() => {
+    sessionGenerationRef.current += 1;
+  }, [isSignedIn]);
+
+  useEffect(() => {
     if (!isSignedIn) {
+      // Nothing from one session may carry over to the next sign-in.
       overviewRequestIdRef.current += 1;
       passesRequestIdRef.current += 1;
       setOverview(null);
@@ -553,6 +569,12 @@ export default function Reports() {
       setAccounts([]);
       setAccountsError(null);
       setAccountSelection([]);
+      setSymbols([]);
+      setAssetTypes([]);
+      setCurrencies([]);
+      setDirections([]);
+      setIncludeNotes(false);
+      setDownloadError(null);
       setSelectedYear(null);
       setCheckoutReturn(null);
       return;
@@ -715,12 +737,13 @@ export default function Reports() {
       return;
     }
     let active = true;
-    const filters = JSON.parse(reportFiltersKey) as TaxReportFilters;
+    const filtersKey = reportFiltersKey;
+    const filters = JSON.parse(filtersKey) as TaxReportFilters;
     setSummaryLoading(true);
     fetchTaxReportSummary(filters)
       .then((loadedSummary) => {
         if (active) {
-          setSummary(loadedSummary);
+          setSummary({ filtersKey, data: loadedSummary });
         }
       })
       .catch(async (error: unknown) => {
@@ -802,6 +825,7 @@ export default function Reports() {
     if (yearSelection === null || downloadsInFlightRef.current.has(reportType)) {
       return;
     }
+    const sessionGeneration = sessionGenerationRef.current;
     downloadsInFlightRef.current.add(reportType);
     setDownloadingReportTypes(Array.from(downloadsInFlightRef.current));
     setDownloadError(null);
@@ -811,8 +835,13 @@ export default function Reports() {
         filters: reportFilters,
         includeNotes: reportType === "TRADE_LEDGER" && includeNotes,
       });
-      saveBlob(blob, filename);
+      if (sessionGeneration === sessionGenerationRef.current) {
+        saveBlob(blob, filename);
+      }
     } catch (error) {
+      if (sessionGeneration !== sessionGenerationRef.current) {
+        return;
+      }
       const message = await resolveReportError(error, reportFilters.taxYear ?? null);
       if (message !== null) {
         setDownloadError(message);
@@ -824,8 +853,7 @@ export default function Reports() {
   };
 
   // A summary for other filters stays hidden while the new one loads.
-  const visibleSummary =
-    summary && yearSelection !== null && summary.taxYear === reportFilters.taxYear ? summary : null;
+  const visibleSummary = summary?.filtersKey === reportFiltersKey ? summary.data : null;
   const purchaseHistory = passes.filter(isPurchaseHistoryPass);
 
   return (
@@ -1818,7 +1846,7 @@ function PositionsTable({ positions }: { positions: PositionSummaryRow[] }) {
                 </TableCell>
                 <TableCell align="right">{row.tradeCount.toLocaleString()}</TableCell>
                 <TableCell align="right" sx={secondaryColumn}>
-                  {row.quantity.toLocaleString()}
+                  {row.quantity.toLocaleString(undefined, { maximumFractionDigits: 8 })}
                 </TableCell>
                 <TableCell align="right">{formatPrice(row.averageBuyPrice)}</TableCell>
                 <TableCell align="right">{formatPrice(row.averageSellPrice)}</TableCell>
