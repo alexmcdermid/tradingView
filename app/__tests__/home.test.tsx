@@ -1,5 +1,5 @@
 // @ts-nocheck
-import { act, render, screen, waitFor, cleanup, fireEvent } from "@testing-library/react";
+import { act, render, screen, waitFor, cleanup, fireEvent, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { createMemoryRouter, RouterProvider } from "react-router";
 import React from "react";
@@ -190,9 +190,9 @@ describe("Home (guest mode)", () => {
     expect(screen.getByRole("button", { name: /sign in/i })).toBeInTheDocument();
   });
 
-  it("lets a guest log a trade locally and splits its margin as the calendar crosses years", async () => {
+  it("lets a guest log a trade locally and charges its margin to each year's P/L as the calendar crosses years", async () => {
     vi.setSystemTime(new Date("2026-12-15T18:00:00Z"));
-    authState.preferences = { dashboardWidgets: ["MARGIN_CHARGED"] };
+    authState.preferences = { dashboardWidgets: ["MARGIN_CHARGED", "TOTAL_REALIZED", "BEST_MONTH"] };
     const router = createMemoryRouter([
       { path: "/", element: <Home /> },
     ]);
@@ -201,6 +201,13 @@ describe("Home (guest mode)", () => {
         <RouterProvider router={router} />
       </ColorModeContext.Provider>
     );
+
+    const readTotalPnl = (year: number) => {
+      const card = screen.getByText(`Total Realized P/L (${year})`).parentElement;
+      return Number(within(card!).getByText(/ USD$/).textContent!.replace(/[^\d.-]/g, ""));
+    };
+    await screen.findByText("Total Realized P/L (2026)");
+    const demoTradesPnl = readTotalPnl(2026);
 
     const user = userEvent.setup();
     await user.click(screen.getByRole("button", { name: /log trade/i }));
@@ -223,11 +230,15 @@ describe("Home (guest mode)", () => {
     expect(mockUpdateTrade).not.toHaveBeenCalled();
     expect(await screen.findByText("Margin Charged (2026)")).toBeInTheDocument();
     expect(await screen.findByText("31.00 USD")).toBeInTheDocument();
+    expect(readTotalPnl(2026)).toBeCloseTo(demoTradesPnl - 31, 2);
 
     await user.click(await screen.findByRole("button", { name: "Next month" }));
     expect(await screen.findByText("Margin Charged (2027)")).toBeInTheDocument();
     expect(await screen.findByText("10.00 USD")).toBeInTheDocument();
     expect(await screen.findByText("2027-01: 10.00 USD")).toBeInTheDocument();
+    // Total Realized P/L and Best Month agree: 100 before margin, less the 10 accrued in 2027.
+    expect(await screen.findAllByText("90.00 USD")).toHaveLength(2);
+    expect(await screen.findByText("+9.00% return • 1 trade")).toBeInTheDocument();
   }, 10000);
 });
 

@@ -99,6 +99,7 @@ import {
   computeClosingMonthMarginFee,
   computeMarginFee,
   computeRealizedPnl,
+  computeTradeNotional,
 } from "../utils/tradeMath";
 import {
   buildSharePayload,
@@ -1315,13 +1316,12 @@ export default function Home() {
     });
   }, [accounts, token, user]);
 
-  // Mirrors the API summary: with closingMonthMarginOnly, each trade nets only the margin accrued in its closing month.
+  // Mirrors the API summary: each trade nets only the margin accrued in its closing month.
   const computeSummary = useCallback((
     list: Trade[],
     month?: string,
     rate?: number,
-    fxDate?: string,
-    { closingMonthMarginOnly = true }: { closingMonthMarginOnly?: boolean } = {}
+    fxDate?: string
   ): PnlSummary => {
     const cadToUsd = resolveCadToUsdRate(rate);
     const rateDate = fxDate ?? new Date().toISOString().slice(0, 10);
@@ -1361,12 +1361,9 @@ export default function Home() {
     };
 
     filtered.forEach((trade) => {
-      const fullMarginFee = toUsdMarginFee(trade);
-      const marginFee = closingMonthMarginOnly
-        ? computeClosingMonthMarginFee(trade, trade.currency === "CAD" ? cadToUsd : 1)
-        : fullMarginFee;
+      const marginFee = computeClosingMonthMarginFee(trade, trade.currency === "CAD" ? cadToUsd : 1);
       const values = {
-        pnl: toUsd(trade) + fullMarginFee - marginFee,
+        pnl: toUsd(trade) + toUsdMarginFee(trade) - marginFee,
         trades: 1,
         notional: toUsdNotional(trade),
         marginFee,
@@ -1435,6 +1432,7 @@ export default function Home() {
     return latestYear > 0 ? latestYear : fallbackYear;
   }, []);
 
+  // Mirrors the API: P/L before margin of the trades closed in the year, minus the margin accrued in it.
   const buildScopedAggregateStats = useCallback(
     (
       list: Trade[],
@@ -1446,11 +1444,20 @@ export default function Home() {
     ): AggregateStats => {
       const scopedYear = year
         ?? (day ? Number(day.slice(0, 4)) : month ? Number(month.slice(0, 4)) : resolveLatestTradeYear(list));
-      const scoped = computeSummary(list, String(scopedYear), rate, fxDate, { closingMonthMarginOnly: false });
-      const marginFee = list.reduce((total, trade) => {
-        const exchangeRate = trade.currency === "CAD" ? scoped.cadToUsdRate : 1;
-        return total + computeAnnualMarginFee(trade, scopedYear, exchangeRate);
-      }, 0);
+      const cadToUsd = resolveCadToUsdRate(rate);
+      const scoped = computeSummary(list, String(scopedYear), rate, fxDate);
+      let pnlBeforeMargin = 0;
+      let notional = 0;
+      let marginFee = 0;
+      list.forEach((trade) => {
+        const exchangeRate = trade.currency === "CAD" ? cadToUsd : 1;
+        marginFee += computeAnnualMarginFee(trade, scopedYear, exchangeRate);
+        if (trade.closedAt.startsWith(String(scopedYear))) {
+          pnlBeforeMargin += (trade.realizedPnl + computeMarginFee(trade)) * exchangeRate;
+          notional += (computeTradeNotional(trade.entryPrice, trade.quantity, trade.assetType) ?? 0) * exchangeRate;
+        }
+      });
+      const totalPnl = Number((pnlBeforeMargin - marginFee).toFixed(2));
       const bestMonth = pickBestBucket(scoped.monthly);
       const scopedMonth = month ?? (day ? day.slice(0, 7) : bestMonth?.period ?? null);
       const bestDay = day
@@ -1459,12 +1466,12 @@ export default function Home() {
             ? scoped.daily.filter((bucket) => bucket.period.startsWith(scopedMonth))
             : []);
       return {
-        totalPnl: scoped.totalPnl,
+        totalPnl,
         tradeCount: scoped.tradeCount,
         tradedDays: scoped.daily.length,
         bestDay,
         bestMonth,
-        pnlPercent: scoped.pnlPercent,
+        pnlPercent: notional > 0 ? Number(((totalPnl / notional) * 100).toFixed(2)) : undefined,
         cadToUsdRate: scoped.cadToUsdRate,
         fxDate: scoped.fxDate,
         year: scopedYear,
