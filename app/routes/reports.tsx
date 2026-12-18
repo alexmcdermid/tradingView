@@ -37,6 +37,7 @@ import {
 } from "../api/reports";
 import type {
   AssetType,
+  CloseDateReportType,
   Currency,
   MarginInterestAccrued,
   PositionSummaryRow,
@@ -51,6 +52,7 @@ import type {
 } from "../api/types";
 import { listUserAccounts } from "../api/users";
 import { useAuth } from "../auth/AuthProvider";
+import { toLocalIsoDate } from "../utils/localDate";
 import type { Route } from "./+types/reports";
 
 export const EXPORT_DISCLOSURE =
@@ -94,12 +96,14 @@ const DIRECTION_LABELS: Record<TradeDirection, string> = {
   SHORT: "Short",
 };
 
-const TAX_REPORT_EXPORTS: {
-  reportType: TaxReportExportType;
+type ReportExport<T extends TaxReportExportType> = {
+  reportType: T;
   name: string;
   description: string;
   format: "PDF" | "Excel" | "CSV";
-}[] = [
+};
+
+const TAX_REPORT_EXPORTS: ReportExport<Exclude<TaxReportExportType, CloseDateReportType>>[] = [
   {
     reportType: "PDF_REPORT",
     name: "PDF report",
@@ -128,6 +132,25 @@ const TAX_REPORT_EXPORTS: {
     format: "CSV",
   },
 ];
+
+const CLOSE_DATE_REPORT_EXPORTS: ReportExport<CloseDateReportType>[] = [
+  {
+    reportType: "CLOSED_TRADES",
+    name: "Closed trades",
+    description: "Raw: every trade with a close date before today.",
+    format: "CSV",
+  },
+  {
+    reportType: "OPEN_TRADES",
+    name: "Open trades",
+    description: "Raw: every trade with a close date after today. Exit prices and P/L are the planned ones.",
+    format: "CSV",
+  },
+];
+
+function isCloseDateReportType(reportType: TaxReportExportType): reportType is CloseDateReportType {
+  return CLOSE_DATE_REPORT_EXPORTS.some((report) => report.reportType === reportType);
+}
 
 export function meta({}: Route.MetaArgs) {
   return [
@@ -320,6 +343,7 @@ export default function Reports() {
   const [currencies, setCurrencies] = useState<Currency[]>([]);
   const [directions, setDirections] = useState<TradeDirection[]>([]);
   const [includeNotes, setIncludeNotes] = useState(false);
+  const [reportTypesIncludingToday, setReportTypesIncludingToday] = useState<CloseDateReportType[]>([]);
 
   const yearSelection = overview ? resolveYearSelection(overview, selectedYear, requestedYear) : null;
 
@@ -420,6 +444,7 @@ export default function Reports() {
       setCurrencies([]);
       setDirections([]);
       setIncludeNotes(false);
+      setReportTypesIncludingToday([]);
       setDownloadError(null);
       return;
     }
@@ -509,11 +534,20 @@ export default function Reports() {
     setDownloadingReportTypes(Array.from(downloadsInFlightRef.current));
     setDownloadError(null);
     try {
-      const { blob, filename } = await downloadTaxReportExport({
-        reportType,
-        filters: reportFilters,
-        includeNotes: reportType === "TRADE_LEDGER" && includeNotes,
-      });
+      const { blob, filename } = await downloadTaxReportExport(
+        isCloseDateReportType(reportType)
+          ? {
+              reportType,
+              filters: { ...reportFilters, taxYear: null },
+              today: toLocalIsoDate(new Date()),
+              includeTradesClosingToday: reportTypesIncludingToday.includes(reportType),
+            }
+          : {
+              reportType,
+              filters: reportFilters,
+              includeNotes: reportType === "TRADE_LEDGER" && includeNotes,
+            }
+      );
       if (sessionGeneration === sessionGenerationRef.current) {
         saveBlob(blob, filename);
       }
@@ -663,9 +697,17 @@ export default function Reports() {
                   symbols,
                   otherFilterCount
                 )}
+                allYearsSelectionDescription={describeSelection(
+                  ALL_YEARS,
+                  accountLabels,
+                  symbols,
+                  otherFilterCount
+                )}
                 downloadingReportTypes={downloadingReportTypes}
                 includeNotes={includeNotes}
                 onIncludeNotesChange={setIncludeNotes}
+                reportTypesIncludingToday={reportTypesIncludingToday}
+                onReportTypesIncludingTodayChange={setReportTypesIncludingToday}
                 onDownload={(reportType) => void handleDownload(reportType)}
                 error={downloadError}
                 onDismissError={() => setDownloadError(null)}
@@ -1105,19 +1147,88 @@ function SummaryOverview({
   );
 }
 
+function ExportOptionCheckbox({
+  label,
+  checked,
+  onChange,
+}: {
+  label: string;
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+}) {
+  return (
+    <FormControlLabel
+      control={
+        <Checkbox size="small" checked={checked} onChange={(event) => onChange(event.target.checked)} />
+      }
+      label={label}
+      slotProps={{ typography: { variant: "body2" } }}
+    />
+  );
+}
+
+function ExportRow({
+  report,
+  downloading,
+  onDownload,
+  children,
+}: {
+  report: ReportExport<TaxReportExportType>;
+  downloading: boolean;
+  onDownload: (reportType: TaxReportExportType) => void;
+  children?: ReactNode;
+}) {
+  return (
+    <Stack
+      role="group"
+      aria-label={report.name}
+      direction={{ xs: "column", sm: "row" }}
+      spacing={{ xs: 1, sm: 2 }}
+      alignItems={{ xs: "flex-start", sm: "center" }}
+      sx={{ py: 1.5 }}
+    >
+      <Box sx={{ flex: 1, minWidth: 0 }}>
+        <Typography fontWeight={600}>{report.name}</Typography>
+        <Typography variant="body2" color="text.secondary">
+          {report.description}
+        </Typography>
+        {children}
+      </Box>
+      <Button
+        variant="outlined"
+        size="small"
+        aria-label={`Download ${report.format}: ${report.name}`}
+        startIcon={downloading ? <CircularProgress size={16} color="inherit" /> : <DownloadIcon />}
+        // Not disabled, which would drop keyboard focus; the download handler ignores repeats.
+        aria-disabled={downloading}
+        onClick={() => onDownload(report.reportType)}
+        sx={{ whiteSpace: "nowrap", flexShrink: 0 }}
+      >
+        Download {report.format}
+      </Button>
+    </Stack>
+  );
+}
+
 function ExportsPanel({
   selectionDescription,
+  allYearsSelectionDescription,
   downloadingReportTypes,
   includeNotes,
   onIncludeNotesChange,
+  reportTypesIncludingToday,
+  onReportTypesIncludingTodayChange,
   onDownload,
   error,
   onDismissError,
 }: {
   selectionDescription: string;
+  allYearsSelectionDescription: string;
   downloadingReportTypes: TaxReportExportType[];
   includeNotes: boolean;
   onIncludeNotesChange: (value: boolean) => void;
+  reportTypesIncludingToday: CloseDateReportType[];
+  onReportTypesIncludingTodayChange: (value: CloseDateReportType[]) => void;
   onDownload: (reportType: TaxReportExportType) => void;
   error: string | null;
   onDismissError: () => void;
@@ -1140,52 +1251,51 @@ function ExportsPanel({
         all your taxable accounts, so account and asset filters don&apos;t narrow it.
       </Typography>
       <Stack divider={<Divider flexItem />} sx={{ mt: 1 }}>
-        {TAX_REPORT_EXPORTS.map((report) => {
-          const downloading = downloadingReportTypes.includes(report.reportType);
-          return (
-            <Stack
-              key={report.reportType}
-              direction={{ xs: "column", sm: "row" }}
-              spacing={{ xs: 1, sm: 2 }}
-              alignItems={{ xs: "flex-start", sm: "center" }}
-              sx={{ py: 1.5 }}
-            >
-              <Box sx={{ flex: 1, minWidth: 0 }}>
-                <Typography fontWeight={600}>{report.name}</Typography>
-                <Typography variant="body2" color="text.secondary">
-                  {report.description}
-                </Typography>
-                {report.reportType === "TRADE_LEDGER" && (
-                  <FormControlLabel
-                    control={
-                      <Checkbox
-                        size="small"
-                        checked={includeNotes}
-                        onChange={(event) => onIncludeNotesChange(event.target.checked)}
-                      />
-                    }
-                    label="Include trade notes"
-                    slotProps={{ typography: { variant: "body2" } }}
-                  />
-                )}
-              </Box>
-              <Button
-                variant="outlined"
-                size="small"
-                aria-label={`Download ${report.format}: ${report.name}`}
-                startIcon={
-                  downloading ? <CircularProgress size={16} color="inherit" /> : <DownloadIcon />
-                }
-                // Not disabled, which would drop keyboard focus; the download handler ignores repeats.
-                aria-disabled={downloading}
-                onClick={() => onDownload(report.reportType)}
-                sx={{ whiteSpace: "nowrap", flexShrink: 0 }}
-              >
-                Download {report.format}
-              </Button>
-            </Stack>
-          );
-        })}
+        {TAX_REPORT_EXPORTS.map((report) => (
+          <ExportRow
+            key={report.reportType}
+            report={report}
+            downloading={downloadingReportTypes.includes(report.reportType)}
+            onDownload={onDownload}
+          >
+            {report.reportType === "TRADE_LEDGER" && (
+              <ExportOptionCheckbox
+                label="Include trade notes"
+                checked={includeNotes}
+                onChange={onIncludeNotesChange}
+              />
+            )}
+          </ExportRow>
+        ))}
+      </Stack>
+      <Typography variant="subtitle1" component="h3" fontWeight={700} sx={{ mt: 2 }}>
+        Closed and open trades
+      </Typography>
+      <Typography variant="body2" color="text.secondary">
+        Split by close date, whatever tax year is selected. Files for:{" "}
+        <strong>{allYearsSelectionDescription}</strong>
+      </Typography>
+      <Stack divider={<Divider flexItem />}>
+        {CLOSE_DATE_REPORT_EXPORTS.map((report) => (
+          <ExportRow
+            key={report.reportType}
+            report={report}
+            downloading={downloadingReportTypes.includes(report.reportType)}
+            onDownload={onDownload}
+          >
+            <ExportOptionCheckbox
+              label="Include trades closing today"
+              checked={reportTypesIncludingToday.includes(report.reportType)}
+              onChange={(checked) =>
+                onReportTypesIncludingTodayChange(
+                  checked
+                    ? [...reportTypesIncludingToday, report.reportType]
+                    : reportTypesIncludingToday.filter((reportType) => reportType !== report.reportType)
+                )
+              }
+            />
+          </ExportRow>
+        ))}
       </Stack>
       {error && (
         <Alert severity="error" onClose={onDismissError} sx={{ mt: 1 }}>

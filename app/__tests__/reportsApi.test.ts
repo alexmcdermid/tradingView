@@ -62,9 +62,11 @@ describe("downloadTaxReportExport", () => {
       filters: { taxYear: 2024 },
     });
     const allYearsDownload = await downloadTaxReportExport({ reportType: "WORKBOOK" });
+    const openTradesDownload = await downloadTaxReportExport({ reportType: "OPEN_TRADES", today: "2026-12-18" });
 
     expect(yearDownload.filename).toBe("tradelog-2024-trade-ledger.csv");
     expect(allYearsDownload.filename).toBe("tradelog-all-years-workbook.xlsx");
+    expect(openTradesDownload.filename).toBe("tradelog-all-years-open-trades.csv");
   });
 
   it("asks for the Excel media type for the workbook", async () => {

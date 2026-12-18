@@ -497,6 +497,47 @@ describe("Reports route", () => {
     expect(exportsPanel).toHaveTextContent("Files for: 2025 · All accounts · All symbols");
   });
 
+  it("exports closed and open trades for every year, each with its own choice to include today", async () => {
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    // Late evening local time, when the UTC date is already tomorrow west of Greenwich.
+    vi.useFakeTimers({ now: new Date(2026, 11, 18, 23, 30), toFake: ["Date"] });
+    const user = userEvent.setup();
+
+    renderReports();
+    await screen.findByRole("region", { name: "USD totals" });
+    await user.click(screen.getByRole("combobox", { name: "Symbols" }));
+    await user.click(await screen.findByRole("option", { name: "AAPL" }));
+    await user.keyboard("{Escape}");
+    const filters: TaxReportFilters = { ...NO_FILTERS, taxYear: null, symbols: ["AAPL"] };
+    expect(screen.getByRole("region", { name: "Exports" })).toHaveTextContent(
+      "Files for: All years · All accounts · AAPL"
+    );
+
+    const closedTrades = within(screen.getByRole("group", { name: "Closed trades" }));
+    await user.click(closedTrades.getByLabelText("Include trades closing today"));
+    await user.click(closedTrades.getByRole("button", { name: "Download CSV: Closed trades" }));
+    await waitFor(() =>
+      expect(mockDownloadTaxReportExport).toHaveBeenLastCalledWith({
+        reportType: "CLOSED_TRADES",
+        filters,
+        today: "2026-12-18",
+        includeTradesClosingToday: true,
+      })
+    );
+
+    const openTrades = within(screen.getByRole("group", { name: "Open trades" }));
+    expect(openTrades.getByLabelText("Include trades closing today")).not.toBeChecked();
+    await user.click(openTrades.getByRole("button", { name: "Download CSV: Open trades" }));
+    await waitFor(() =>
+      expect(mockDownloadTaxReportExport).toHaveBeenLastCalledWith({
+        reportType: "OPEN_TRADES",
+        filters,
+        today: "2026-12-18",
+        includeTradesClosingToday: false,
+      })
+    );
+  });
+
   it("filters to unassigned trades only", async () => {
     mockListUserAccounts.mockResolvedValue([account("acct-1", "Margin")]);
     const user = userEvent.setup();
@@ -630,7 +671,7 @@ describe("Reports route", () => {
     expect(await screen.findByRole("region", { name: "USD totals" })).toBeInTheDocument();
   });
 
-  it("clears one session's filters and notes choice before the next sign-in", async () => {
+  it("clears one session's filters and export options before the next sign-in", async () => {
     authState.logout = vi.fn(() => {
       authState.user = null;
       authState.token = null;
@@ -640,6 +681,7 @@ describe("Reports route", () => {
     const router = renderReports();
     await screen.findByRole("region", { name: "USD totals" });
     await user.click(screen.getByLabelText("Include trade notes"));
+    await user.click(screen.getAllByLabelText("Include trades closing today")[0]);
     await user.click(screen.getByRole("combobox", { name: "Symbols" }));
     await user.click(await screen.findByRole("option", { name: "AAPL" }));
     await user.keyboard("{Escape}");
@@ -655,6 +697,7 @@ describe("Reports route", () => {
     await screen.findByRole("region", { name: "USD totals" });
     expect(mockFetchTaxReportSummary).toHaveBeenLastCalledWith({ taxYear: 2025, ...NO_FILTERS });
     expect(screen.getByLabelText("Include trade notes")).not.toBeChecked();
+    expect(screen.getAllByLabelText("Include trades closing today")[0]).not.toBeChecked();
   });
 
   it("drops a tax year overview that arrives after its session ended", async () => {

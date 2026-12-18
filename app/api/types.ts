@@ -328,13 +328,24 @@ export interface TaxReportFilters {
   directions?: TradeDirection[];
 }
 
-// Raw CSVs (transactions, trade ledger) and computed reports (Excel workbook, PDF) with the CRA view.
-export type TaxReportExportType = "TRANSACTIONS" | "TRADE_LEDGER" | "WORKBOOK" | "PDF_REPORT";
+// Trade ledgers split by close date: before today is closed, after today is open.
+export type CloseDateReportType = "CLOSED_TRADES" | "OPEN_TRADES";
+
+// Raw CSVs (transactions, trade ledgers) and computed reports (Excel workbook, PDF) with the CRA view.
+export type TaxReportExportType =
+  | "TRANSACTIONS"
+  | "TRADE_LEDGER"
+  | CloseDateReportType
+  | "WORKBOOK"
+  | "PDF_REPORT";
 
 export interface TaxReportExportRequest {
   reportType: TaxReportExportType;
   filters?: TaxReportFilters;
   includeNotes?: boolean;
+  // The user's local date, yyyy-MM-dd. Required for CLOSED_TRADES and OPEN_TRADES, unused otherwise.
+  today?: string;
+  includeTradesClosingToday?: boolean;
 }
 
 export interface SummaryRow {

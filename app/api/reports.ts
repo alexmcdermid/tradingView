@@ -19,6 +19,8 @@ const EXPORT_MEDIA_TYPES: Record<ExportFormat, string> = {
 const EXPORT_FILENAMES: Record<TaxReportExportType, { slug: string; extension: ExportFormat }> = {
   TRANSACTIONS: { slug: "transactions", extension: "csv" },
   TRADE_LEDGER: { slug: "trade-ledger", extension: "csv" },
+  CLOSED_TRADES: { slug: "closed-trades", extension: "csv" },
+  OPEN_TRADES: { slug: "open-trades", extension: "csv" },
   WORKBOOK: { slug: "workbook", extension: "xlsx" },
   PDF_REPORT: { slug: "report", extension: "pdf" },
 };
