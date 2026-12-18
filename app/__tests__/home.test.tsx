@@ -54,6 +54,7 @@ const mockFetchTrades = vi.fn<() => Promise<{ items: Trade[]; page: number; size
 const mockFetchSummary = vi.fn();
 const mockFetchAggregateStats = vi.fn();
 const mockFetchTaxablePnl = vi.fn();
+const mockFetchAccountStats = vi.fn();
 const mockCreateTrade = vi.fn();
 const mockUpdateTrade = vi.fn();
 const mockMoveTradesToClosedAt = vi.fn();
@@ -89,6 +90,7 @@ vi.mock("../api/trades", () => ({
   fetchSummary: (...args: Parameters<typeof mockFetchSummary>) => mockFetchSummary(...args),
   fetchAggregateStats: (...args: Parameters<typeof mockFetchAggregateStats>) => mockFetchAggregateStats(...args),
   fetchTaxablePnl: (...args: Parameters<typeof mockFetchTaxablePnl>) => mockFetchTaxablePnl(...args),
+  fetchAccountStats: (...args: Parameters<typeof mockFetchAccountStats>) => mockFetchAccountStats(...args),
   createTrade: (...args: Parameters<typeof mockCreateTrade>) => mockCreateTrade(...args),
   updateTrade: (...args: Parameters<typeof mockUpdateTrade>) => mockUpdateTrade(...args),
   moveTradesToClosedAt: (...args: Parameters<typeof mockMoveTradesToClosedAt>) =>
@@ -114,6 +116,20 @@ vi.mock("../api/shares", () => ({
   listUserShareLinks: (...args: Parameters<typeof mockListUserShareLinks>) =>
     mockListUserShareLinks(...args),
 }));
+
+const YEARLY_PNL_WIDGETS = ["TOTAL_REALIZED", "BEST_MONTH", "BEST_DAY", "DAILY_AVG_YTD", "TAX_OWED", "ACCOUNT_STATS"];
+
+const tileText = (title: string) => screen.getByText(title).closest(".MuiCard-root")!.textContent;
+
+// A trade opened in 2026 and closed 2027-01-11: 100 before margin, less the 10 accrued in 2027.
+const expectYearlyPnlTilesToShowOnly2027Margin = async () => {
+  await waitFor(() => expect(tileText("Total Realized P/L (2027)")).toContain("(2027)90.00 USD+9.00% return • 1 trade"));
+  expect(tileText("Best Month (2027)")).toContain("(2027)90.00 USD2027-01 • 1 trade");
+  expect(tileText("Best Day (2027-01)")).toContain("(2027-01)90.00 USD2027-01-11 • 1 trade");
+  expect(tileText("Daily P/L Avg YTD (2027)")).toMatch(/[^\d]90\.00 USD avg on 1 day traded/);
+  expect(tileText("Tax Owing (2027)")).toMatch(/[^\d]90\.00 USD taxable P\/L/);
+  await waitFor(() => expect(tileText("Account Stats (2027)")).toMatch(/[^\d]90\.00 USD1 trade • 9% return/));
+};
 
 describe("Home (guest mode)", () => {
   beforeEach(() => {
@@ -192,7 +208,7 @@ describe("Home (guest mode)", () => {
 
   it("lets a guest log a trade locally and charges its margin to each year's P/L as the calendar crosses years", async () => {
     vi.setSystemTime(new Date("2026-12-15T18:00:00Z"));
-    authState.preferences = { dashboardWidgets: ["MARGIN_CHARGED", "TOTAL_REALIZED", "BEST_MONTH"] };
+    authState.preferences = { dashboardWidgets: ["MARGIN_CHARGED", ...YEARLY_PNL_WIDGETS] };
     const router = createMemoryRouter([
       { path: "/", element: <Home /> },
     ]);
@@ -236,9 +252,7 @@ describe("Home (guest mode)", () => {
     expect(await screen.findByText("Margin Charged (2027)")).toBeInTheDocument();
     expect(await screen.findByText("10.00 USD")).toBeInTheDocument();
     expect(await screen.findByText("2027-01: 10.00 USD")).toBeInTheDocument();
-    // Total Realized P/L and Best Month agree: 100 before margin, less the 10 accrued in 2027.
-    expect(await screen.findAllByText("90.00 USD")).toHaveLength(2);
-    expect(await screen.findByText("+9.00% return • 1 trade")).toBeInTheDocument();
+    await expectYearlyPnlTilesToShowOnly2027Margin();
   }, 10000);
 });
 
@@ -307,6 +321,7 @@ describe("Home (authenticated)", () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.clearAllMocks();
     cleanup();
   });
@@ -566,6 +581,48 @@ describe("Home (authenticated)", () => {
     expect(await screen.findByText(/Margin Charged \(\d{4}\)/)).toBeInTheDocument();
     expect(await screen.findByText("120.50 USD")).toBeInTheDocument();
     expect(await screen.findByText(`${calendarMonth}: 20.25 USD`)).toBeInTheDocument();
+  });
+
+  it("shows the API's yearly P/L on every tile instead of the trade's recorded P/L", async () => {
+    vi.setSystemTime(new Date("2027-01-20T18:00:00Z"));
+    authState.preferences = { dashboardWidgets: YEARLY_PNL_WIDGETS };
+    const fx = { cadToUsdRate: 0.732, fxDate: "2027-01-20" };
+    const january = { pnl: 90, trades: 1, pnlPercent: 9, marginFee: 10 };
+    // Recorded P/L is 59: it deducts the 31 of margin accrued in 2026 as well.
+    mockFetchTrades.mockResolvedValue({
+      items: [{
+        id: "1", symbol: "MSFT", currency: "USD", assetType: "STOCK", direction: "LONG", quantity: 10,
+        entryPrice: 100, exitPrice: 110, fees: 0, marginRate: 36.5, realizedPnl: 59,
+        openedAt: "2026-12-01", closedAt: "2027-01-11",
+        createdAt: "2026-12-01T15:00:00Z", updatedAt: "2026-12-01T15:00:00Z",
+      }],
+      page: 0, size: 50, totalPages: 1, totalElements: 1, hasNext: false, hasPrevious: false,
+    });
+    mockFetchAggregateStats.mockResolvedValue({
+      ...fx, totalPnl: 90, tradeCount: 1, tradedDays: 1, pnlPercent: 9, marginFee: 10, year: 2027, month: "2027-01",
+      bestMonth: { period: "2027-01", ...january }, bestDay: { period: "2027-01-11", ...january },
+    });
+    mockFetchTaxablePnl.mockResolvedValue({ ...fx, totalPnl: 90, year: 2027 });
+    mockFetchAccountStats.mockResolvedValue([{
+      accountId: null, accountName: "Unassigned", totalPnl: 90, monthlyAveragePnl: 90, tradedDayAveragePnl: 90,
+      averageTradePnl: 90, totalNotional: 1000, pnlPercent: 9, tradeCount: 1, tradedDays: 1, activeMonths: 1, year: 2027,
+    }]);
+    const router = createMemoryRouter([
+      { path: "/", element: <Home /> },
+    ]);
+    render(
+      <ColorModeContext.Provider value={{ mode: "light", setMode: vi.fn(), toggleMode: vi.fn() }}>
+        <RouterProvider router={router} />
+      </ColorModeContext.Provider>
+    );
+
+    await screen.findByText("Total Realized P/L (2027)");
+    await expectYearlyPnlTilesToShowOnly2027Margin();
+    // 12 NYSE trading days from January 1 to 20.
+    expect(tileText("Daily P/L Avg YTD (2027)")).toContain("(2027)7.50 USD12 total trading days");
+    expect(mockFetchAggregateStats).toHaveBeenLastCalledWith(2027, "2027-01", undefined);
+    expect(mockFetchTaxablePnl).toHaveBeenLastCalledWith(2027);
+    expect(mockFetchAccountStats).toHaveBeenLastCalledWith(2027);
   });
 
   it("calculates the tax widget from taxable P/L only", async () => {
