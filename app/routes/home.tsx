@@ -1457,7 +1457,7 @@ export default function Home() {
           notional += (computeTradeNotional(trade.entryPrice, trade.quantity, trade.assetType) ?? 0) * exchangeRate;
         }
       });
-      const totalPnl = Number((pnlBeforeMargin - marginFee).toFixed(2));
+      const totalPnl = pnlBeforeMargin - marginFee;
       const bestMonth = pickBestBucket(scoped.monthly);
       const scopedMonth = month ?? (day ? day.slice(0, 7) : bestMonth?.period ?? null);
       const bestDay = day
@@ -1466,7 +1466,7 @@ export default function Home() {
             ? scoped.daily.filter((bucket) => bucket.period.startsWith(scopedMonth))
             : []);
       return {
-        totalPnl,
+        totalPnl: Number(totalPnl.toFixed(2)),
         tradeCount: scoped.tradeCount,
         tradedDays: scoped.daily.length,
         bestDay,

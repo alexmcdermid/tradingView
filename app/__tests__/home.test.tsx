@@ -131,6 +131,13 @@ const expectYearlyPnlTilesToShowOnly2027Margin = async () => {
   await waitFor(() => expect(tileText("Account Stats (2027)")).toMatch(/[^\d]90\.00 USD1 trade • 9% return/));
 };
 
+const logTrade = async (user: ReturnType<typeof userEvent.setup>, currency: string, fields: Array<[RegExp, string]>) => {
+  await user.click(screen.getByRole("button", { name: /log trade/i }));
+  await user.click(within(await screen.findByRole("dialog")).getByRole("button", { name: currency }));
+  fields.forEach(([label, value]) => fireEvent.change(screen.getByLabelText(label), { target: { value } }));
+  await user.click(screen.getByRole("button", { name: /save/i }));
+};
+
 describe("Home (guest mode)", () => {
   beforeEach(() => {
     authState.user = null;
@@ -226,17 +233,10 @@ describe("Home (guest mode)", () => {
     const demoTradesPnl = readTotalPnl(2026);
 
     const user = userEvent.setup();
-    await user.click(screen.getByRole("button", { name: /log trade/i }));
-
-    fireEvent.change(await screen.findByLabelText(/symbol/i), { target: { value: "MSFT" } });
-    fireEvent.change(screen.getByLabelText(/quantity/i), { target: { value: "10" } });
-    fireEvent.change(screen.getByLabelText(/entry price/i), { target: { value: "100" } });
-    fireEvent.change(screen.getByLabelText(/exit price/i), { target: { value: "110" } });
-    fireEvent.change(screen.getByLabelText(/margin rate/i), { target: { value: "36.5" } });
-    fireEvent.change(screen.getByLabelText(/opened/i), { target: { value: "2026-12-01" } });
-    fireEvent.change(screen.getByLabelText(/closed/i), { target: { value: "2027-01-11" } });
-
-    await user.click(screen.getByRole("button", { name: /save/i }));
+    await logTrade(user, "USD", [
+      [/symbol/i, "MSFT"], [/quantity/i, "10"], [/entry price/i, "100"], [/exit price/i, "110"],
+      [/margin rate/i, "36.5"], [/opened/i, "2026-12-01"], [/closed/i, "2027-01-11"],
+    ]);
 
     await waitFor(() => {
       expect(screen.getByText("MSFT")).toBeInTheDocument();
@@ -253,6 +253,31 @@ describe("Home (guest mode)", () => {
     expect(await screen.findByText("10.00 USD")).toBeInTheDocument();
     expect(await screen.findByText("2027-01: 10.00 USD")).toBeInTheDocument();
     await expectYearlyPnlTilesToShowOnly2027Margin();
+  }, 10000);
+
+  it("calculates a guest's yearly return before rounding the converted P/L to cents", async () => {
+    vi.setSystemTime(new Date("2026-12-15T18:00:00Z"));
+    authState.preferences = { dashboardWidgets: ["TOTAL_REALIZED"] };
+    const router = createMemoryRouter([
+      { path: "/", element: <Home /> },
+    ]);
+    render(
+      <ColorModeContext.Provider value={{ mode: "light", setMode: vi.fn(), toggleMode: vi.fn() }}>
+        <RouterProvider router={router} />
+      </ColorModeContext.Provider>
+    );
+
+    const user = userEvent.setup();
+    await logTrade(user, "CAD", [
+      [/symbol/i, "SHOP"], [/quantity/i, "1"], [/entry price/i, "10"], [/exit price/i, "11"],
+      [/margin rate/i, "0"], [/opened/i, "2027-01-11"], [/closed/i, "2027-01-11"],
+    ]);
+    await user.click(await screen.findByRole("button", { name: "Next month" }));
+
+    // 0.732 on 7.32 is 10%; the displayed 0.73 on 7.32 would be 9.97%.
+    await waitFor(() =>
+      expect(tileText("Total Realized P/L (2027)")).toContain("(2027)0.73 USD+10.00% return • 1 trade")
+    );
   }, 10000);
 });
 
@@ -584,7 +609,8 @@ describe("Home (authenticated)", () => {
   });
 
   it("shows the API's yearly P/L on every tile instead of the trade's recorded P/L", async () => {
-    vi.setSystemTime(new Date("2027-01-20T18:00:00Z"));
+    // Local noon, because the trading day count uses the local date.
+    vi.setSystemTime(new Date(2027, 0, 20, 12));
     authState.preferences = { dashboardWidgets: YEARLY_PNL_WIDGETS };
     const fx = { cadToUsdRate: 0.732, fxDate: "2027-01-20" };
     const january = { pnl: 90, trades: 1, pnlPercent: 9, marginFee: 10 };
