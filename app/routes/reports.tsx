@@ -329,10 +329,9 @@ export default function Reports() {
   const [summaryLoading, setSummaryLoading] = useState(false);
   const [summaryError, setSummaryError] = useState<string | null>(null);
   const [summaryReloadCount, setSummaryReloadCount] = useState(0);
-  const [downloadError, setDownloadError] = useState<{
-    reportType: TaxReportExportType;
-    message: string;
-  } | null>(null);
+  // Per section, so exports failing at the same time in both don't replace each other's error.
+  const [tradeReportsError, setTradeReportsError] = useState<string | null>(null);
+  const [taxExportsError, setTaxExportsError] = useState<string | null>(null);
   const [downloadingReportTypes, setDownloadingReportTypes] = useState<TaxReportExportType[]>([]);
   const downloadsInFlightRef = useRef(new Set<TaxReportExportType>());
   // Bumped on every sign-in and sign-out, so a response for an earlier session is dropped.
@@ -443,7 +442,8 @@ export default function Reports() {
       setDirections([]);
       setIncludeNotes(false);
       setReportTypesIncludingToday([]);
-      setDownloadError(null);
+      setTradeReportsError(null);
+      setTaxExportsError(null);
       return;
     }
     void loadOverview();
@@ -523,8 +523,9 @@ export default function Reports() {
     if (yearSelection === null || downloadsInFlightRef.current.has(reportType)) {
       return;
     }
+    const setDownloadError = isTradeReportType(reportType) ? setTradeReportsError : setTaxExportsError;
     if (symbolsError) {
-      setDownloadError({ reportType, message: symbolsError });
+      setDownloadError(symbolsError);
       return;
     }
     const sessionGeneration = sessionGenerationRef.current;
@@ -556,7 +557,7 @@ export default function Reports() {
       if (isUnauthorized(error)) {
         handleUnauthorized();
       } else {
-        setDownloadError({ reportType, message: errorMessage(error, "The export could not be downloaded.") });
+        setDownloadError(errorMessage(error, "The export could not be downloaded."));
       }
     } finally {
       downloadsInFlightRef.current.delete(reportType);
@@ -660,8 +661,8 @@ export default function Reports() {
                 reportTypesIncludingToday={reportTypesIncludingToday}
                 onReportTypesIncludingTodayChange={setReportTypesIncludingToday}
                 onDownload={(reportType) => void handleDownload(reportType)}
-                error={downloadError && isTradeReportType(downloadError.reportType) ? downloadError.message : null}
-                onDismissError={() => setDownloadError(null)}
+                error={tradeReportsError}
+                onDismissError={() => setTradeReportsError(null)}
               />
               <Stack component="section" aria-labelledby="tax-reports-heading" spacing={3}>
                 <Box>
@@ -721,8 +722,8 @@ export default function Reports() {
                   includeNotes={includeNotes}
                   onIncludeNotesChange={setIncludeNotes}
                   onDownload={(reportType) => void handleDownload(reportType)}
-                  error={downloadError && !isTradeReportType(downloadError.reportType) ? downloadError.message : null}
-                  onDismissError={() => setDownloadError(null)}
+                  error={taxExportsError}
+                  onDismissError={() => setTaxExportsError(null)}
                 />
                 {visibleSummary && visibleSummary.tradeCount > 0 && (
                   <SummaryBreakdowns summary={visibleSummary} />

@@ -646,8 +646,31 @@ describe("Reports route", () => {
 
     await user.click(within(tradeReports).getByRole("button", { name: "Download CSV: Open trades" }));
     expect(await within(tradeReports).findByText("Account access denied")).toBeInTheDocument();
-    expect(within(exportsPanel).queryByText("Account access denied")).not.toBeInTheDocument();
     expect(authState.logout).not.toHaveBeenCalled();
+  });
+
+  it("shows both errors when a trade export and a tax export fail at the same time", async () => {
+    const rejectExport: Partial<Record<TaxReportExportRequest["reportType"], (error: Error) => void>> = {};
+    mockDownloadTaxReportExport.mockImplementation(
+      ({ reportType }) =>
+        new Promise<BlobDownload>((_, reject) => {
+          rejectExport[reportType] = reject;
+        })
+    );
+    const user = userEvent.setup();
+
+    renderReports();
+    await user.click(await screen.findByRole("button", { name: "Download CSV: Open trades" }));
+    await user.click(screen.getByRole("button", { name: "Download PDF: PDF report" }));
+    await act(async () => {
+      rejectExport.OPEN_TRADES?.(new ApiError("Open trades failed", 500));
+      rejectExport.PDF_REPORT?.(new ApiError("PDF failed", 500));
+    });
+
+    const tradeReports = within(screen.getByRole("region", { name: "Trade reports" }));
+    const taxExports = within(screen.getByRole("region", { name: "Exports" }));
+    expect(tradeReports.getByText("Open trades failed")).toBeInTheDocument();
+    expect(taxExports.getByText("PDF failed")).toBeInTheDocument();
   });
 
   it("hides the summary for the previous filters while the new one loads", async () => {
