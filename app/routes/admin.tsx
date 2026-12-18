@@ -152,7 +152,7 @@ export default function Admin() {
           <Stack direction="row" spacing={1}>
             {user && (
               <Button component={RouterLink} to="/admin/reports" variant="contained" size="small">
-                Tax reports
+                Reports
               </Button>
             )}
             <Button

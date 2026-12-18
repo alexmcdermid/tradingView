@@ -19,6 +19,7 @@ import {
   type TouchEvent,
 } from "react";
 import type { PnlBucket } from "../api/types";
+import { toLocalIsoDate } from "../utils/localDate";
 import { readTradeIdsFromDataTransfer } from "./tradeDragData";
 
 interface MonthlyCalendarProps {
@@ -67,9 +68,6 @@ const pad2 = (value: number) => String(value).padStart(2, "0");
 
 const toIsoDate = (date: Date) =>
   `${date.getUTCFullYear()}-${pad2(date.getUTCMonth() + 1)}-${pad2(date.getUTCDate())}`;
-
-const toLocalIsoDate = (date: Date) =>
-  `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
 
 const observedUsMarketHoliday = (year: number, monthIndex: number, day: number) => {
   const date = new Date(Date.UTC(year, monthIndex, day));

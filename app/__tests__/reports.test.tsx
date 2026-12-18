@@ -279,8 +279,8 @@ describe("Reports route", () => {
 
     renderReports();
 
-    expect(screen.getByRole("heading", { name: "Tax reports" })).toBeInTheDocument();
-    expect(screen.getByText("Sign in to view your tax reports.")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Reports" })).toBeInTheDocument();
+    expect(screen.getByText("Sign in to view your reports.")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Sign in" })).toBeInTheDocument();
     expect(mockFetchTaxYearOverview).not.toHaveBeenCalled();
   });
@@ -291,7 +291,7 @@ describe("Reports route", () => {
     renderReports();
 
     expect(
-      screen.getByText("Tax reports are in preview and available to admins only for now.")
+      screen.getByText("Reports are in preview and available to admins only for now.")
     ).toBeInTheDocument();
     expect(mockFetchTaxYearOverview).not.toHaveBeenCalled();
     expect(mockListUserAccounts).not.toHaveBeenCalled();
@@ -497,6 +497,49 @@ describe("Reports route", () => {
     expect(exportsPanel).toHaveTextContent("Files for: 2025 · All accounts · All symbols");
   });
 
+  it("exports closed and open trades for every year, each with its own choice to include today", async () => {
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    // Late evening local time, when the UTC date is already tomorrow west of Greenwich.
+    vi.useFakeTimers({ now: new Date(2026, 11, 18, 23, 30), toFake: ["Date"] });
+    const user = userEvent.setup();
+
+    renderReports();
+    await screen.findByRole("region", { name: "USD totals" });
+    await user.click(screen.getByRole("combobox", { name: "Symbols" }));
+    await user.click(await screen.findByRole("option", { name: "AAPL" }));
+    await user.keyboard("{Escape}");
+    const filters: TaxReportFilters = { ...NO_FILTERS, taxYear: null, symbols: ["AAPL"] };
+    const tradeReports = screen.getByRole("region", { name: "Trade reports" });
+    expect(tradeReports).toHaveTextContent("Files for: All years · All accounts · AAPL");
+    expect(screen.getByRole("region", { name: "Exports" })).toHaveTextContent(
+      "Files for: 2025 · All accounts · AAPL"
+    );
+
+    const closedTrades = within(within(tradeReports).getByRole("group", { name: "Closed trades" }));
+    await user.click(closedTrades.getByLabelText("Include trades closing today"));
+    await user.click(closedTrades.getByRole("button", { name: "Download CSV: Closed trades" }));
+    await waitFor(() =>
+      expect(mockDownloadTaxReportExport).toHaveBeenLastCalledWith({
+        reportType: "CLOSED_TRADES",
+        filters,
+        today: "2026-12-18",
+        includeTradesClosingToday: true,
+      })
+    );
+
+    const openTrades = within(within(tradeReports).getByRole("group", { name: "Open trades" }));
+    expect(openTrades.getByLabelText("Include trades closing today")).not.toBeChecked();
+    await user.click(openTrades.getByRole("button", { name: "Download CSV: Open trades" }));
+    await waitFor(() =>
+      expect(mockDownloadTaxReportExport).toHaveBeenLastCalledWith({
+        reportType: "OPEN_TRADES",
+        filters,
+        today: "2026-12-18",
+        includeTradesClosingToday: false,
+      })
+    );
+  });
+
   it("filters to unassigned trades only", async () => {
     mockListUserAccounts.mockResolvedValue([account("acct-1", "Margin")]);
     const user = userEvent.setup();
@@ -515,20 +558,14 @@ describe("Reports route", () => {
     );
   });
 
-  it("suggests the selected year's symbols, or every year's for all years", async () => {
+  it("suggests every year's symbols, since the trade reports cover every year", async () => {
     const user = userEvent.setup();
 
     renderReports();
     await screen.findByRole("region", { name: "USD totals" });
     await user.click(screen.getByRole("combobox", { name: "Symbols" }));
-    const yearOptions = await screen.findAllByRole("option");
-    expect(yearOptions.map((option) => option.textContent)).toEqual(["AAPL", "MSFT"]);
-    await user.keyboard("{Escape}");
-
-    await user.click(screen.getByRole("button", { name: /^All years / }));
-    await user.click(screen.getByRole("combobox", { name: "Symbols" }));
-    const allYearOptions = await screen.findAllByRole("option");
-    expect(allYearOptions.map((option) => option.textContent)).toEqual(["AAPL", "MSFT", "NVDA", "SHOP"]);
+    const symbolOptions = await screen.findAllByRole("option");
+    expect(symbolOptions.map((option) => option.textContent)).toEqual(["AAPL", "MSFT", "NVDA", "SHOP"]);
   });
 
   it("saves the export under the server filename and revokes the object URL", async () => {
@@ -595,7 +632,7 @@ describe("Reports route", () => {
     expect(screen.queryByText("Reports are unavailable")).not.toBeInTheDocument();
   });
 
-  it("shows a failed export next to the export buttons", async () => {
+  it("shows a failed export in the section it was started from", async () => {
     mockDownloadTaxReportExport.mockRejectedValue(new ApiError("Account access denied", 403));
     const user = userEvent.setup();
 
@@ -603,8 +640,37 @@ describe("Reports route", () => {
     await user.click(await screen.findByRole("button", { name: "Download CSV: Transactions" }));
 
     const exportsPanel = screen.getByRole("region", { name: "Exports" });
+    const tradeReports = screen.getByRole("region", { name: "Trade reports" });
     expect(await within(exportsPanel).findByText("Account access denied")).toBeInTheDocument();
+    expect(within(tradeReports).queryByText("Account access denied")).not.toBeInTheDocument();
+
+    await user.click(within(tradeReports).getByRole("button", { name: "Download CSV: Open trades" }));
+    expect(await within(tradeReports).findByText("Account access denied")).toBeInTheDocument();
     expect(authState.logout).not.toHaveBeenCalled();
+  });
+
+  it("shows both errors when a trade export and a tax export fail at the same time", async () => {
+    const rejectExport: Partial<Record<TaxReportExportRequest["reportType"], (error: Error) => void>> = {};
+    mockDownloadTaxReportExport.mockImplementation(
+      ({ reportType }) =>
+        new Promise<BlobDownload>((_, reject) => {
+          rejectExport[reportType] = reject;
+        })
+    );
+    const user = userEvent.setup();
+
+    renderReports();
+    await user.click(await screen.findByRole("button", { name: "Download CSV: Open trades" }));
+    await user.click(screen.getByRole("button", { name: "Download PDF: PDF report" }));
+    await act(async () => {
+      rejectExport.OPEN_TRADES?.(new ApiError("Open trades failed", 500));
+      rejectExport.PDF_REPORT?.(new ApiError("PDF failed", 500));
+    });
+
+    const tradeReports = within(screen.getByRole("region", { name: "Trade reports" }));
+    const taxExports = within(screen.getByRole("region", { name: "Exports" }));
+    expect(tradeReports.getByText("Open trades failed")).toBeInTheDocument();
+    expect(taxExports.getByText("PDF failed")).toBeInTheDocument();
   });
 
   it("hides the summary for the previous filters while the new one loads", async () => {
@@ -630,7 +696,7 @@ describe("Reports route", () => {
     expect(await screen.findByRole("region", { name: "USD totals" })).toBeInTheDocument();
   });
 
-  it("clears one session's filters and notes choice before the next sign-in", async () => {
+  it("clears one session's filters and export options before the next sign-in", async () => {
     authState.logout = vi.fn(() => {
       authState.user = null;
       authState.token = null;
@@ -640,12 +706,13 @@ describe("Reports route", () => {
     const router = renderReports();
     await screen.findByRole("region", { name: "USD totals" });
     await user.click(screen.getByLabelText("Include trade notes"));
+    await user.click(screen.getAllByLabelText("Include trades closing today")[0]);
     await user.click(screen.getByRole("combobox", { name: "Symbols" }));
     await user.click(await screen.findByRole("option", { name: "AAPL" }));
     await user.keyboard("{Escape}");
     mockFetchTaxReportSummary.mockRejectedValueOnce(new ApiError("Unauthorized", 401));
     await user.click(screen.getByRole("button", { name: /^All years / }));
-    expect(await screen.findByText("Your session expired. Sign in again to view your tax reports.")).toBeInTheDocument();
+    expect(await screen.findByText("Your session expired. Sign in again to view your reports.")).toBeInTheDocument();
 
     authState.user = { sub: "user-2", email: "other-admin@example.com" };
     authState.token = "cookie-session";
@@ -655,6 +722,7 @@ describe("Reports route", () => {
     await screen.findByRole("region", { name: "USD totals" });
     expect(mockFetchTaxReportSummary).toHaveBeenLastCalledWith({ taxYear: 2025, ...NO_FILTERS });
     expect(screen.getByLabelText("Include trade notes")).not.toBeChecked();
+    expect(screen.getAllByLabelText("Include trades closing today")[0]).not.toBeChecked();
   });
 
   it("drops a tax year overview that arrives after its session ended", async () => {
@@ -671,7 +739,7 @@ describe("Reports route", () => {
     mockListUserAccounts.mockRejectedValueOnce(new ApiError("Unauthorized", 401));
 
     const router = renderReports();
-    expect(await screen.findByText("Your session expired. Sign in again to view your tax reports.")).toBeInTheDocument();
+    expect(await screen.findByText("Your session expired. Sign in again to view your reports.")).toBeInTheDocument();
     authState.user = { sub: "user-2", email: "other-admin@example.com" };
     authState.token = "cookie-session";
     authState.profile = { id: "profile-2", admin: true };
@@ -768,7 +836,7 @@ describe("Reports route", () => {
     renderReports();
 
     expect(
-      await screen.findByText("Your session expired. Sign in again to view your tax reports.")
+      await screen.findByText("Your session expired. Sign in again to view your reports.")
     ).toBeInTheDocument();
     expect(authState.logout).toHaveBeenCalled();
     expect(screen.getByRole("button", { name: "Sign in" })).toBeInTheDocument();
