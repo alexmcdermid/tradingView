@@ -1,5 +1,5 @@
 // @ts-nocheck
-import { act, render, screen, waitFor, cleanup, fireEvent } from "@testing-library/react";
+import { act, render, screen, waitFor, cleanup, fireEvent, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { createMemoryRouter, RouterProvider } from "react-router";
 import React from "react";
@@ -54,6 +54,7 @@ const mockFetchTrades = vi.fn<() => Promise<{ items: Trade[]; page: number; size
 const mockFetchSummary = vi.fn();
 const mockFetchAggregateStats = vi.fn();
 const mockFetchTaxablePnl = vi.fn();
+const mockFetchAccountStats = vi.fn();
 const mockCreateTrade = vi.fn();
 const mockUpdateTrade = vi.fn();
 const mockMoveTradesToClosedAt = vi.fn();
@@ -89,6 +90,7 @@ vi.mock("../api/trades", () => ({
   fetchSummary: (...args: Parameters<typeof mockFetchSummary>) => mockFetchSummary(...args),
   fetchAggregateStats: (...args: Parameters<typeof mockFetchAggregateStats>) => mockFetchAggregateStats(...args),
   fetchTaxablePnl: (...args: Parameters<typeof mockFetchTaxablePnl>) => mockFetchTaxablePnl(...args),
+  fetchAccountStats: (...args: Parameters<typeof mockFetchAccountStats>) => mockFetchAccountStats(...args),
   createTrade: (...args: Parameters<typeof mockCreateTrade>) => mockCreateTrade(...args),
   updateTrade: (...args: Parameters<typeof mockUpdateTrade>) => mockUpdateTrade(...args),
   moveTradesToClosedAt: (...args: Parameters<typeof mockMoveTradesToClosedAt>) =>
@@ -114,6 +116,27 @@ vi.mock("../api/shares", () => ({
   listUserShareLinks: (...args: Parameters<typeof mockListUserShareLinks>) =>
     mockListUserShareLinks(...args),
 }));
+
+const YEARLY_PNL_WIDGETS = ["TOTAL_REALIZED", "BEST_MONTH", "BEST_DAY", "DAILY_AVG_YTD", "TAX_OWED", "ACCOUNT_STATS"];
+
+const tileText = (title: string) => screen.getByText(title).closest(".MuiCard-root")!.textContent;
+
+// A trade opened in 2026 and closed 2027-01-11: 100 before margin, less the 10 accrued in 2027.
+const expectYearlyPnlTilesToShowOnly2027Margin = async () => {
+  await waitFor(() => expect(tileText("Total Realized P/L (2027)")).toContain("(2027)90.00 USD+9.00% return • 1 trade"));
+  expect(tileText("Best Month (2027)")).toContain("(2027)90.00 USD2027-01 • 1 trade");
+  expect(tileText("Best Day (2027-01)")).toContain("(2027-01)90.00 USD2027-01-11 • 1 trade");
+  expect(tileText("Daily P/L Avg YTD (2027)")).toMatch(/[^\d]90\.00 USD avg on 1 day traded/);
+  expect(tileText("Tax Owing (2027)")).toMatch(/[^\d]90\.00 USD taxable P\/L/);
+  await waitFor(() => expect(tileText("Account Stats (2027)")).toMatch(/[^\d]90\.00 USD1 trade • 9% return/));
+};
+
+const logTrade = async (user: ReturnType<typeof userEvent.setup>, currency: string, fields: Array<[RegExp, string]>) => {
+  await user.click(screen.getByRole("button", { name: /log trade/i }));
+  await user.click(within(await screen.findByRole("dialog")).getByRole("button", { name: currency }));
+  fields.forEach(([label, value]) => fireEvent.change(screen.getByLabelText(label), { target: { value } }));
+  await user.click(screen.getByRole("button", { name: /save/i }));
+};
 
 describe("Home (guest mode)", () => {
   beforeEach(() => {
@@ -190,9 +213,51 @@ describe("Home (guest mode)", () => {
     expect(screen.getByRole("button", { name: /sign in/i })).toBeInTheDocument();
   });
 
-  it("lets a guest log a trade locally and splits its margin as the calendar crosses years", async () => {
+  it("lets a guest log a trade locally and charges its margin to each year's P/L as the calendar crosses years", async () => {
     vi.setSystemTime(new Date("2026-12-15T18:00:00Z"));
-    authState.preferences = { dashboardWidgets: ["MARGIN_CHARGED"] };
+    authState.preferences = { dashboardWidgets: ["MARGIN_CHARGED", ...YEARLY_PNL_WIDGETS] };
+    const router = createMemoryRouter([
+      { path: "/", element: <Home /> },
+    ]);
+    render(
+      <ColorModeContext.Provider value={{ mode: "light", setMode: vi.fn(), toggleMode: vi.fn() }}>
+        <RouterProvider router={router} />
+      </ColorModeContext.Provider>
+    );
+
+    const readTotalPnl = (year: number) => {
+      const card = screen.getByText(`Total Realized P/L (${year})`).parentElement;
+      return Number(within(card!).getByText(/ USD$/).textContent!.replace(/[^\d.-]/g, ""));
+    };
+    await screen.findByText("Total Realized P/L (2026)");
+    const demoTradesPnl = readTotalPnl(2026);
+
+    const user = userEvent.setup();
+    await logTrade(user, "USD", [
+      [/symbol/i, "MSFT"], [/quantity/i, "10"], [/entry price/i, "100"], [/exit price/i, "110"],
+      [/margin rate/i, "36.5"], [/opened/i, "2026-12-01"], [/closed/i, "2027-01-11"],
+    ]);
+
+    await waitFor(() => {
+      expect(screen.getByText("MSFT")).toBeInTheDocument();
+    });
+
+    expect(mockCreateTrade).not.toHaveBeenCalled();
+    expect(mockUpdateTrade).not.toHaveBeenCalled();
+    expect(await screen.findByText("Margin Charged (2026)")).toBeInTheDocument();
+    expect(await screen.findByText("31.00 USD")).toBeInTheDocument();
+    expect(readTotalPnl(2026)).toBeCloseTo(demoTradesPnl - 31, 2);
+
+    await user.click(await screen.findByRole("button", { name: "Next month" }));
+    expect(await screen.findByText("Margin Charged (2027)")).toBeInTheDocument();
+    expect(await screen.findByText("10.00 USD")).toBeInTheDocument();
+    expect(await screen.findByText("2027-01: 10.00 USD")).toBeInTheDocument();
+    await expectYearlyPnlTilesToShowOnly2027Margin();
+  }, 10000);
+
+  it("calculates a guest's yearly return before rounding the converted P/L to cents", async () => {
+    vi.setSystemTime(new Date("2026-12-15T18:00:00Z"));
+    authState.preferences = { dashboardWidgets: ["TOTAL_REALIZED"] };
     const router = createMemoryRouter([
       { path: "/", element: <Home /> },
     ]);
@@ -203,31 +268,16 @@ describe("Home (guest mode)", () => {
     );
 
     const user = userEvent.setup();
-    await user.click(screen.getByRole("button", { name: /log trade/i }));
-
-    fireEvent.change(await screen.findByLabelText(/symbol/i), { target: { value: "MSFT" } });
-    fireEvent.change(screen.getByLabelText(/quantity/i), { target: { value: "10" } });
-    fireEvent.change(screen.getByLabelText(/entry price/i), { target: { value: "100" } });
-    fireEvent.change(screen.getByLabelText(/exit price/i), { target: { value: "110" } });
-    fireEvent.change(screen.getByLabelText(/margin rate/i), { target: { value: "36.5" } });
-    fireEvent.change(screen.getByLabelText(/opened/i), { target: { value: "2026-12-01" } });
-    fireEvent.change(screen.getByLabelText(/closed/i), { target: { value: "2027-01-11" } });
-
-    await user.click(screen.getByRole("button", { name: /save/i }));
-
-    await waitFor(() => {
-      expect(screen.getByText("MSFT")).toBeInTheDocument();
-    });
-
-    expect(mockCreateTrade).not.toHaveBeenCalled();
-    expect(mockUpdateTrade).not.toHaveBeenCalled();
-    expect(await screen.findByText("Margin Charged (2026)")).toBeInTheDocument();
-    expect(await screen.findByText("31.00 USD")).toBeInTheDocument();
-
+    await logTrade(user, "CAD", [
+      [/symbol/i, "SHOP"], [/quantity/i, "1"], [/entry price/i, "10"], [/exit price/i, "11"],
+      [/margin rate/i, "0"], [/opened/i, "2027-01-11"], [/closed/i, "2027-01-11"],
+    ]);
     await user.click(await screen.findByRole("button", { name: "Next month" }));
-    expect(await screen.findByText("Margin Charged (2027)")).toBeInTheDocument();
-    expect(await screen.findByText("10.00 USD")).toBeInTheDocument();
-    expect(await screen.findByText("2027-01: 10.00 USD")).toBeInTheDocument();
+
+    // 0.732 on 7.32 is 10%; the displayed 0.73 on 7.32 would be 9.97%.
+    await waitFor(() =>
+      expect(tileText("Total Realized P/L (2027)")).toContain("(2027)0.73 USD+10.00% return • 1 trade")
+    );
   }, 10000);
 });
 
@@ -296,6 +346,7 @@ describe("Home (authenticated)", () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.clearAllMocks();
     cleanup();
   });
@@ -555,6 +606,49 @@ describe("Home (authenticated)", () => {
     expect(await screen.findByText(/Margin Charged \(\d{4}\)/)).toBeInTheDocument();
     expect(await screen.findByText("120.50 USD")).toBeInTheDocument();
     expect(await screen.findByText(`${calendarMonth}: 20.25 USD`)).toBeInTheDocument();
+  });
+
+  it("shows the API's yearly P/L on every tile instead of the trade's recorded P/L", async () => {
+    // Local noon, because the trading day count uses the local date.
+    vi.setSystemTime(new Date(2027, 0, 20, 12));
+    authState.preferences = { dashboardWidgets: YEARLY_PNL_WIDGETS };
+    const fx = { cadToUsdRate: 0.732, fxDate: "2027-01-20" };
+    const january = { pnl: 90, trades: 1, pnlPercent: 9, marginFee: 10 };
+    // Recorded P/L is 59: it deducts the 31 of margin accrued in 2026 as well.
+    mockFetchTrades.mockResolvedValue({
+      items: [{
+        id: "1", symbol: "MSFT", currency: "USD", assetType: "STOCK", direction: "LONG", quantity: 10,
+        entryPrice: 100, exitPrice: 110, fees: 0, marginRate: 36.5, realizedPnl: 59,
+        openedAt: "2026-12-01", closedAt: "2027-01-11",
+        createdAt: "2026-12-01T15:00:00Z", updatedAt: "2026-12-01T15:00:00Z",
+      }],
+      page: 0, size: 50, totalPages: 1, totalElements: 1, hasNext: false, hasPrevious: false,
+    });
+    mockFetchAggregateStats.mockResolvedValue({
+      ...fx, totalPnl: 90, tradeCount: 1, tradedDays: 1, pnlPercent: 9, marginFee: 10, year: 2027, month: "2027-01",
+      bestMonth: { period: "2027-01", ...january }, bestDay: { period: "2027-01-11", ...january },
+    });
+    mockFetchTaxablePnl.mockResolvedValue({ ...fx, totalPnl: 90, year: 2027 });
+    mockFetchAccountStats.mockResolvedValue([{
+      accountId: null, accountName: "Unassigned", totalPnl: 90, monthlyAveragePnl: 90, tradedDayAveragePnl: 90,
+      averageTradePnl: 90, totalNotional: 1000, pnlPercent: 9, tradeCount: 1, tradedDays: 1, activeMonths: 1, year: 2027,
+    }]);
+    const router = createMemoryRouter([
+      { path: "/", element: <Home /> },
+    ]);
+    render(
+      <ColorModeContext.Provider value={{ mode: "light", setMode: vi.fn(), toggleMode: vi.fn() }}>
+        <RouterProvider router={router} />
+      </ColorModeContext.Provider>
+    );
+
+    await screen.findByText("Total Realized P/L (2027)");
+    await expectYearlyPnlTilesToShowOnly2027Margin();
+    // 12 NYSE trading days from January 1 to 20.
+    expect(tileText("Daily P/L Avg YTD (2027)")).toContain("(2027)7.50 USD12 total trading days");
+    expect(mockFetchAggregateStats).toHaveBeenLastCalledWith(2027, "2027-01", undefined);
+    expect(mockFetchTaxablePnl).toHaveBeenLastCalledWith(2027);
+    expect(mockFetchAccountStats).toHaveBeenLastCalledWith(2027);
   });
 
   it("calculates the tax widget from taxable P/L only", async () => {
