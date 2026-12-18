@@ -37,7 +37,6 @@ import {
 } from "../api/reports";
 import type {
   AssetType,
-  CloseDateReportType,
   Currency,
   MarginInterestAccrued,
   PositionSummaryRow,
@@ -48,6 +47,7 @@ import type {
   TaxReportSummary,
   TaxYearOverview,
   TradeDirection,
+  TradeReportType,
   TradingAccount,
 } from "../api/types";
 import { listUserAccounts } from "../api/users";
@@ -103,7 +103,7 @@ type ReportExport<T extends TaxReportExportType> = {
   format: "PDF" | "Excel" | "CSV";
 };
 
-const TAX_REPORT_EXPORTS: ReportExport<Exclude<TaxReportExportType, CloseDateReportType>>[] = [
+const TAX_REPORT_EXPORTS: ReportExport<Exclude<TaxReportExportType, TradeReportType>>[] = [
   {
     reportType: "PDF_REPORT",
     name: "PDF report",
@@ -133,7 +133,7 @@ const TAX_REPORT_EXPORTS: ReportExport<Exclude<TaxReportExportType, CloseDateRep
   },
 ];
 
-const CLOSE_DATE_REPORT_EXPORTS: ReportExport<CloseDateReportType>[] = [
+const TRADE_REPORT_EXPORTS: ReportExport<TradeReportType>[] = [
   {
     reportType: "CLOSED_TRADES",
     name: "Closed trades",
@@ -148,16 +148,16 @@ const CLOSE_DATE_REPORT_EXPORTS: ReportExport<CloseDateReportType>[] = [
   },
 ];
 
-function isCloseDateReportType(reportType: TaxReportExportType): reportType is CloseDateReportType {
-  return CLOSE_DATE_REPORT_EXPORTS.some((report) => report.reportType === reportType);
+function isTradeReportType(reportType: TaxReportExportType): reportType is TradeReportType {
+  return TRADE_REPORT_EXPORTS.some((report) => report.reportType === reportType);
 }
 
 export function meta({}: Route.MetaArgs) {
   return [
-    { title: "Tax reports | Admin" },
+    { title: "Reports | Admin" },
     {
       name: "description",
-      content: "Summaries and accountant exports by tax year, account and symbol.",
+      content: "Trade reports, tax summaries and accountant exports by account and symbol.",
     },
   ];
 }
@@ -329,7 +329,10 @@ export default function Reports() {
   const [summaryLoading, setSummaryLoading] = useState(false);
   const [summaryError, setSummaryError] = useState<string | null>(null);
   const [summaryReloadCount, setSummaryReloadCount] = useState(0);
-  const [downloadError, setDownloadError] = useState<string | null>(null);
+  const [downloadError, setDownloadError] = useState<{
+    reportType: TaxReportExportType;
+    message: string;
+  } | null>(null);
   const [downloadingReportTypes, setDownloadingReportTypes] = useState<TaxReportExportType[]>([]);
   const downloadsInFlightRef = useRef(new Set<TaxReportExportType>());
   // Bumped on every sign-in and sign-out, so a response for an earlier session is dropped.
@@ -343,7 +346,7 @@ export default function Reports() {
   const [currencies, setCurrencies] = useState<Currency[]>([]);
   const [directions, setDirections] = useState<TradeDirection[]>([]);
   const [includeNotes, setIncludeNotes] = useState(false);
-  const [reportTypesIncludingToday, setReportTypesIncludingToday] = useState<CloseDateReportType[]>([]);
+  const [reportTypesIncludingToday, setReportTypesIncludingToday] = useState<TradeReportType[]>([]);
 
   const yearSelection = overview ? resolveYearSelection(overview, selectedYear, requestedYear) : null;
 
@@ -367,16 +370,11 @@ export default function Reports() {
     ],
     [accounts]
   );
-  const symbolOptions = useMemo(() => {
-    if (!overview || yearSelection === null) {
-      return [];
-    }
-    const years =
-      yearSelection === ALL_YEARS
-        ? overview.years
-        : overview.years.filter((item) => item.taxYear === yearSelection);
-    return Array.from(new Set(years.flatMap((item) => item.symbols))).sort();
-  }, [overview, yearSelection]);
+  // Every year's symbols, since the filters also apply to the trade reports, which cover every year.
+  const symbolOptions = useMemo(
+    () => Array.from(new Set(overview?.years.flatMap((item) => item.symbols))).sort(),
+    [overview]
+  );
   const allYearsTradeCount =
     overview?.years.reduce((total, item) => total + item.closedTradeCount, 0) ?? 0;
   const otherFilterCount = assetTypes.length + currencies.length + directions.length;
@@ -526,7 +524,7 @@ export default function Reports() {
       return;
     }
     if (symbolsError) {
-      setDownloadError(symbolsError);
+      setDownloadError({ reportType, message: symbolsError });
       return;
     }
     const sessionGeneration = sessionGenerationRef.current;
@@ -535,7 +533,7 @@ export default function Reports() {
     setDownloadError(null);
     try {
       const { blob, filename } = await downloadTaxReportExport(
-        isCloseDateReportType(reportType)
+        isTradeReportType(reportType)
           ? {
               reportType,
               filters: { ...reportFilters, taxYear: null },
@@ -558,7 +556,7 @@ export default function Reports() {
       if (isUnauthorized(error)) {
         handleUnauthorized();
       } else {
-        setDownloadError(errorMessage(error, "The export could not be downloaded."));
+        setDownloadError({ reportType, message: errorMessage(error, "The export could not be downloaded.") });
       }
     } finally {
       downloadsInFlightRef.current.delete(reportType);
@@ -588,13 +586,13 @@ export default function Reports() {
           <Box>
             <Stack direction="row" spacing={1} alignItems="center">
               <Typography variant="h4" component="h1" fontWeight={800}>
-                Tax reports
+                Reports
               </Typography>
               <Chip label="Admin preview" size="small" color="warning" variant="outlined" />
             </Stack>
             <Typography color="text.secondary" sx={{ mt: 0.5 }}>
-              Summaries and accountant exports of your closed trades. Pick a tax year, accounts and
-              symbols in any mix, or leave them empty for everything.
+              Trade reports list your closed and open trades. Tax reports summarize them by tax year
+              for you and your accountant.
             </Typography>
           </Box>
 
@@ -603,15 +601,15 @@ export default function Reports() {
             <Stack spacing={2} alignItems="flex-start">
               <Alert severity={sessionExpired ? "warning" : "info"} sx={{ alignSelf: "stretch" }}>
                 {sessionExpired
-                  ? "Your session expired. Sign in again to view your tax reports."
-                  : "Sign in to view your tax reports."}
+                  ? "Your session expired. Sign in again to view your reports."
+                  : "Sign in to view your reports."}
               </Alert>
               <Box>{loginButton}</Box>
             </Stack>
           )}
           {isSignedIn && !isAdmin && (
             <Alert severity="info">
-              Tax reports are in preview and available to admins only for now.
+              Reports are in preview and available to admins only for now.
             </Alert>
           )}
 
@@ -633,35 +631,6 @@ export default function Reports() {
 
           {canViewReports && overview && yearSelection !== null && (
             <>
-              <Box component="section" aria-labelledby="tax-year-heading">
-                <Typography id="tax-year-heading" variant="h6" component="h2" sx={{ mb: 1.5 }}>
-                  Tax year
-                </Typography>
-                <Box
-                  sx={{
-                    display: "grid",
-                    gridTemplateColumns: "repeat(auto-fill, minmax(140px, 1fr))",
-                    gap: 1.5,
-                  }}
-                >
-                  <YearTile
-                    label="All years"
-                    closedTradeCount={allYearsTradeCount}
-                    selected={yearSelection === ALL_YEARS}
-                    onSelect={() => setSelectedYear(ALL_YEARS)}
-                  />
-                  {overview.years.map((item) => (
-                    <YearTile
-                      key={item.taxYear}
-                      label={String(item.taxYear)}
-                      closedTradeCount={item.closedTradeCount}
-                      selected={item.taxYear === yearSelection}
-                      onSelect={() => setSelectedYear(item.taxYear)}
-                    />
-                  ))}
-                </Box>
-              </Box>
-
               <ReportFiltersPanel
                 accountOptions={accountOptions}
                 accountsError={accountsError}
@@ -680,41 +649,85 @@ export default function Reports() {
                 hasFilters={hasFilters}
                 onClearFilters={handleClearFilters}
               />
-              <SummaryOverview
-                yearSelection={yearSelection}
-                summary={visibleSummary}
-                loading={summaryLoading}
-                error={summaryError}
-                onRetry={() => setSummaryReloadCount((count) => count + 1)}
-              />
-              {visibleSummary && visibleSummary.positions.length > 0 && (
-                <PositionsTable positions={visibleSummary.positions} />
-              )}
-              <ExportsPanel
+              <TradeReportsPanel
                 selectionDescription={describeSelection(
-                  yearSelection,
-                  accountLabels,
-                  symbols,
-                  otherFilterCount
-                )}
-                allYearsSelectionDescription={describeSelection(
                   ALL_YEARS,
                   accountLabels,
                   symbols,
                   otherFilterCount
                 )}
                 downloadingReportTypes={downloadingReportTypes}
-                includeNotes={includeNotes}
-                onIncludeNotesChange={setIncludeNotes}
                 reportTypesIncludingToday={reportTypesIncludingToday}
                 onReportTypesIncludingTodayChange={setReportTypesIncludingToday}
                 onDownload={(reportType) => void handleDownload(reportType)}
-                error={downloadError}
+                error={downloadError && isTradeReportType(downloadError.reportType) ? downloadError.message : null}
                 onDismissError={() => setDownloadError(null)}
               />
-              {visibleSummary && visibleSummary.tradeCount > 0 && (
-                <SummaryBreakdowns summary={visibleSummary} />
-              )}
+              <Stack component="section" aria-labelledby="tax-reports-heading" spacing={3}>
+                <Box>
+                  <Typography id="tax-reports-heading" variant="h5" component="h2" fontWeight={700}>
+                    Tax reports
+                  </Typography>
+                  <Typography variant="body2" color="text.secondary">
+                    Summary and accountant exports for one tax year, or all years.
+                  </Typography>
+                </Box>
+                <Box component="section" aria-labelledby="tax-year-heading">
+                  <Typography id="tax-year-heading" variant="h6" component="h3" sx={{ mb: 1.5 }}>
+                    Tax year
+                  </Typography>
+                  <Box
+                    sx={{
+                      display: "grid",
+                      gridTemplateColumns: "repeat(auto-fill, minmax(140px, 1fr))",
+                      gap: 1.5,
+                    }}
+                  >
+                    <YearTile
+                      label="All years"
+                      closedTradeCount={allYearsTradeCount}
+                      selected={yearSelection === ALL_YEARS}
+                      onSelect={() => setSelectedYear(ALL_YEARS)}
+                    />
+                    {overview.years.map((item) => (
+                      <YearTile
+                        key={item.taxYear}
+                        label={String(item.taxYear)}
+                        closedTradeCount={item.closedTradeCount}
+                        selected={item.taxYear === yearSelection}
+                        onSelect={() => setSelectedYear(item.taxYear)}
+                      />
+                    ))}
+                  </Box>
+                </Box>
+                <SummaryOverview
+                  yearSelection={yearSelection}
+                  summary={visibleSummary}
+                  loading={summaryLoading}
+                  error={summaryError}
+                  onRetry={() => setSummaryReloadCount((count) => count + 1)}
+                />
+                {visibleSummary && visibleSummary.positions.length > 0 && (
+                  <PositionsTable positions={visibleSummary.positions} />
+                )}
+                <ExportsPanel
+                  selectionDescription={describeSelection(
+                    yearSelection,
+                    accountLabels,
+                    symbols,
+                    otherFilterCount
+                  )}
+                  downloadingReportTypes={downloadingReportTypes}
+                  includeNotes={includeNotes}
+                  onIncludeNotesChange={setIncludeNotes}
+                  onDownload={(reportType) => void handleDownload(reportType)}
+                  error={downloadError && !isTradeReportType(downloadError.reportType) ? downloadError.message : null}
+                  onDismissError={() => setDownloadError(null)}
+                />
+                {visibleSummary && visibleSummary.tradeCount > 0 && (
+                  <SummaryBreakdowns summary={visibleSummary} />
+                )}
+              </Stack>
             </>
           )}
         </Stack>
@@ -866,8 +879,7 @@ function ReportFiltersPanel({
               Filters
             </Typography>
             <Typography variant="body2" color="text.secondary">
-              Filters apply to the summary and to every export. Leave a filter empty to include
-              everything.
+              Filters apply to every report on this page. Leave a filter empty to include everything.
             </Typography>
           </Box>
           <Button size="small" onClick={onClearFilters} disabled={!hasFilters}>
@@ -922,7 +934,7 @@ function ReportFiltersPanel({
                 label="Symbols"
                 placeholder={symbols.length === 0 ? "All symbols" : ""}
                 error={symbolsError !== null}
-                helperText={symbolsError ?? "Pick from the selected year, or type a symbol and press Enter."}
+                helperText={symbolsError ?? "Pick a symbol, or type one and press Enter."}
                 slotProps={{ inputLabel: { ...params.InputLabelProps, shrink: true } }}
               />
             )}
@@ -1015,7 +1027,7 @@ function MarginInterestAccruedPanel({
       aria-label="Margin interest accrued"
       sx={{ p: 2 }}
     >
-      <Typography variant="subtitle1" component="h3" fontWeight={700}>
+      <Typography variant="subtitle1" component="h4" fontWeight={700}>
         Margin interest accrued {period}
       </Typography>
       <Typography variant="caption" color="text.secondary">
@@ -1054,7 +1066,7 @@ function SummaryOverview({
   const heading = yearSelection === ALL_YEARS ? "All years summary" : `${yearSelection} summary`;
   return (
     <Box component="section" aria-labelledby="summary-heading">
-      <Typography id="summary-heading" variant="h5" component="h2" fontWeight={700}>
+      <Typography id="summary-heading" variant="h6" component="h3" fontWeight={700}>
         {heading}
       </Typography>
       {summary && summary.tradeCount > 0 && (
@@ -1210,12 +1222,9 @@ function ExportRow({
   );
 }
 
-function ExportsPanel({
+function TradeReportsPanel({
   selectionDescription,
-  allYearsSelectionDescription,
   downloadingReportTypes,
-  includeNotes,
-  onIncludeNotesChange,
   reportTypesIncludingToday,
   onReportTypesIncludingTodayChange,
   onDownload,
@@ -1223,12 +1232,67 @@ function ExportsPanel({
   onDismissError,
 }: {
   selectionDescription: string;
-  allYearsSelectionDescription: string;
+  downloadingReportTypes: TaxReportExportType[];
+  reportTypesIncludingToday: TradeReportType[];
+  onReportTypesIncludingTodayChange: (value: TradeReportType[]) => void;
+  onDownload: (reportType: TaxReportExportType) => void;
+  error: string | null;
+  onDismissError: () => void;
+}) {
+  return (
+    <Box component="section" aria-labelledby="trade-reports-heading">
+      <Typography id="trade-reports-heading" variant="h5" component="h2" fontWeight={700}>
+        Trade reports
+      </Typography>
+      <Typography variant="body2" color="text.secondary">
+        Every trade in every year, split by close date. Files for: <strong>{selectionDescription}</strong>
+      </Typography>
+      <Paper variant="outlined" sx={{ mt: 1.5, px: { xs: 2, sm: 3 }, py: 1 }}>
+        <Stack divider={<Divider flexItem />}>
+          {TRADE_REPORT_EXPORTS.map((report) => (
+            <ExportRow
+              key={report.reportType}
+              report={report}
+              downloading={downloadingReportTypes.includes(report.reportType)}
+              onDownload={onDownload}
+            >
+              <ExportOptionCheckbox
+                label="Include trades closing today"
+                checked={reportTypesIncludingToday.includes(report.reportType)}
+                onChange={(checked) =>
+                  onReportTypesIncludingTodayChange(
+                    checked
+                      ? [...reportTypesIncludingToday, report.reportType]
+                      : reportTypesIncludingToday.filter((reportType) => reportType !== report.reportType)
+                  )
+                }
+              />
+            </ExportRow>
+          ))}
+        </Stack>
+        {error && (
+          <Alert severity="error" onClose={onDismissError} sx={{ my: 1 }}>
+            {error}
+          </Alert>
+        )}
+      </Paper>
+    </Box>
+  );
+}
+
+function ExportsPanel({
+  selectionDescription,
+  downloadingReportTypes,
+  includeNotes,
+  onIncludeNotesChange,
+  onDownload,
+  error,
+  onDismissError,
+}: {
+  selectionDescription: string;
   downloadingReportTypes: TaxReportExportType[];
   includeNotes: boolean;
   onIncludeNotesChange: (value: boolean) => void;
-  reportTypesIncludingToday: CloseDateReportType[];
-  onReportTypesIncludingTodayChange: (value: CloseDateReportType[]) => void;
   onDownload: (reportType: TaxReportExportType) => void;
   error: string | null;
   onDismissError: () => void;
@@ -1240,7 +1304,7 @@ function ExportsPanel({
       aria-labelledby="exports-heading"
       sx={{ p: { xs: 2, sm: 3 } }}
     >
-      <Typography id="exports-heading" variant="h6" component="h2">
+      <Typography id="exports-heading" variant="h6" component="h3">
         Exports
       </Typography>
       <Typography variant="body2" color="text.secondary">
@@ -1268,35 +1332,6 @@ function ExportsPanel({
           </ExportRow>
         ))}
       </Stack>
-      <Typography variant="subtitle1" component="h3" fontWeight={700} sx={{ mt: 2 }}>
-        Closed and open trades
-      </Typography>
-      <Typography variant="body2" color="text.secondary">
-        Split by close date, whatever tax year is selected. Files for:{" "}
-        <strong>{allYearsSelectionDescription}</strong>
-      </Typography>
-      <Stack divider={<Divider flexItem />}>
-        {CLOSE_DATE_REPORT_EXPORTS.map((report) => (
-          <ExportRow
-            key={report.reportType}
-            report={report}
-            downloading={downloadingReportTypes.includes(report.reportType)}
-            onDownload={onDownload}
-          >
-            <ExportOptionCheckbox
-              label="Include trades closing today"
-              checked={reportTypesIncludingToday.includes(report.reportType)}
-              onChange={(checked) =>
-                onReportTypesIncludingTodayChange(
-                  checked
-                    ? [...reportTypesIncludingToday, report.reportType]
-                    : reportTypesIncludingToday.filter((reportType) => reportType !== report.reportType)
-                )
-              }
-            />
-          </ExportRow>
-        ))}
-      </Stack>
       {error && (
         <Alert severity="error" onClose={onDismissError} sx={{ mt: 1 }}>
           {error}
@@ -1318,7 +1353,7 @@ function PositionsTable({ positions }: { positions: PositionSummaryRow[] }) {
       aria-labelledby="positions-heading"
       sx={{ p: { xs: 2, sm: 3 }, minWidth: 0 }}
     >
-      <Typography id="positions-heading" variant="h6" component="h2">
+      <Typography id="positions-heading" variant="h6" component="h3">
         Positions
       </Typography>
       <Typography variant="body2" color="text.secondary">
@@ -1411,7 +1446,7 @@ function SummaryTable({
   const secondaryColumn = { display: { xs: "none", sm: "table-cell" } };
   return (
     <Paper variant="outlined" sx={{ p: 2, minWidth: 0 }}>
-      <Typography variant="subtitle1" component="h3" fontWeight={700}>
+      <Typography variant="subtitle1" component="h4" fontWeight={700}>
         {title}
       </Typography>
       {caption && (

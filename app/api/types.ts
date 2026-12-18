@@ -329,13 +329,13 @@ export interface TaxReportFilters {
 }
 
 // Trade ledgers split by close date: before today is closed, after today is open.
-export type CloseDateReportType = "CLOSED_TRADES" | "OPEN_TRADES";
+export type TradeReportType = "CLOSED_TRADES" | "OPEN_TRADES";
 
 // Raw CSVs (transactions, trade ledgers) and computed reports (Excel workbook, PDF) with the CRA view.
 export type TaxReportExportType =
   | "TRANSACTIONS"
   | "TRADE_LEDGER"
-  | CloseDateReportType
+  | TradeReportType
   | "WORKBOOK"
   | "PDF_REPORT";
 
